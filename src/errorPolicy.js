@@ -114,6 +114,10 @@ export function classifyError(err, context = {}) {
     return { kind: 'never_retry', code, reason: brief };
   }
 
+  if (code === 'BITBROWSER_MEMORY_PRESSURE') {
+    return { kind: 'transient', code: 'bitbrowser_memory_pressure', reason: brief };
+  }
+
   if (matchesAny(CONFIG_PATTERNS, message)) {
     return { kind: 'config', code: 'config_error', reason: brief };
   }

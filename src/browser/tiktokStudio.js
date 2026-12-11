@@ -1,9 +1,21 @@
 import { installTkqInPage } from './injected.js';
 import { resolveItemPath } from '../folderScanner.js';
+import path from 'node:path';
 
 const UPLOAD_URL = 'https://www.tiktok.com/tiktokstudio/upload?from=upload';
 const PUBLISH_CONFIRM_TIMEOUT_MS = 45000;
 export const UPLOAD_RECEIPT_TIMEOUT_MS = 90000;
+const VIDEO_MIMES = {
+  '.mp4': ['video/mp4'],
+  '.mov': ['video/quicktime'],
+  '.mkv': ['video/x-matroska'],
+  '.webm': ['video/webm'],
+  '.m4v': ['video/x-m4v', 'video/mp4'],
+  '.avi': ['video/x-msvideo', 'video/avi'],
+  '.wmv': ['video/x-ms-wmv'],
+  '.mpg': ['video/mpeg'],
+  '.mpeg': ['video/mpeg'],
+};
 
 export async function selectVideoFile({ page, fileInput, absolutePath, filename, log, receiptTimeoutMs = UPLOAD_RECEIPT_TIMEOUT_MS }) {
   try {
@@ -68,25 +80,41 @@ export async function withPageLogs(page, log, work) {
   }
 }
 
-// 此处尚未选文件；允许一次重新加载，不能把后续上传/发布放进这个重试循环。
-export async function waitForVideoInput(page, log) {
-  const input = page.locator('input[type="file"][accept="video/*"]').first();
+function findUploadVideoInput(acceptedTypes) {
+  if (location.origin !== 'https://www.tiktok.com' || !/^\/tiktokstudio\/upload\/?$/.test(location.pathname)) return null;
+  if (document.querySelector('video, [data-e2e="video_preview"], [data-e2e="upload_status_container"]')) return null;
+  // TikTok 既有 video/* 的版本，也有逐个列出扩展名的版本。文件控件本身可以是隐藏的。
+  const candidates = Array.from(document.querySelectorAll('input[type="file"][accept]')).filter(input =>
+    !input.matches(':disabled') && !input.hasAttribute('webkitdirectory') &&
+    input.accept.split(',').some(type => acceptedTypes.includes(type.trim().toLowerCase())));
+  if (candidates.length !== 1 || candidates[0].files?.length) return null;
+  return candidates[0];
+}
+
+async function waitForUploadInput(page, filename, timeout) {
+  const extension = path.extname(filename).toLowerCase();
+  const acceptedTypes = ['video/*', ...(extension ? [extension, ...(VIDEO_MIMES[extension] || [])] : [])];
+  const handle = await page.waitForFunction(findUploadVideoInput, acceptedTypes, { polling: 200, timeout });
+  return handle.asElement();
+}
+
+// 此处尚未选文件。只有空白上传页允许重载一次，不能把后续上传/发布放进重试循环。
+export async function waitForVideoInput(page, log, filename = '', { timeoutMs = 90000 } = {}) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      await input.waitFor({ state: 'attached', timeout: 90000 });
-      return input;
+      return await waitForUploadInput(page, filename, timeoutMs);
     } catch (err) {
       if (err.name !== 'TimeoutError') throw err;
       const view = await page.evaluate(() => ({
-        path: location.pathname, title: document.title,
+        origin: location.origin, path: location.pathname, title: document.title,
         hasVideo: Boolean(document.querySelector('video, [data-e2e="video_preview"], [data-e2e="upload_status_container"]')),
         inputs: Array.from(document.querySelectorAll('input[type="file"]')).map(el => el.accept),
       })).catch(() => null);
-      if (view?.path && !view.path.includes('/tiktokstudio/upload')) {
+      if (view && (view.origin !== 'https://www.tiktok.com' || !/^\/tiktokstudio\/upload\/?$/.test(view.path))) {
         throw new Error(`上传页尚未就绪：当前路径 ${view.path}，请检查登录或验证页面；尚未选择视频`);
       }
       if (!attempt && view && !view.hasVideo && view.inputs.length === 0) {
-        log.warn('上传页90秒仍未出现选文件控件；尚未选择视频，重新加载一次');
+        log.warn('等待上传页选文件控件超时；尚未选择视频，重新加载一次');
         await page.goto(UPLOAD_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
         continue;
       }
@@ -177,14 +205,16 @@ export async function fillCaption(page, config, log) {
 // 页面是不是已经处于"可以直接选文件"的干净状态：在上传页、有可用的文件输入框、
 // 且没有已经选中在编辑中的视频（上一次如果失败在选完文件之后，会卡在"编辑已选
 // 视频"这个状态，这时候页面上根本没有 <input type=file>）。
-async function isCleanUploadPage(page) {
+async function isCleanUploadPage(page, filename) {
   if (!page.url().includes('/tiktokstudio/upload')) return false;
   try {
-    await page.locator('input[type="file"][accept="video/*"]').first().waitFor({ state: 'attached', timeout: 3000 });
-  } catch {
-    return false;
+    const input = await waitForUploadInput(page, filename, 3000);
+    await input.dispose().catch(() => {});
+    return true;
+  } catch (err) {
+    if (err.name === 'TimeoutError') return false;
+    throw err;
   }
-  return page.evaluate(() => !document.querySelector('video, [data-e2e="video_preview"], [data-e2e="upload_status_container"]'));
 }
 
 // 原脚本全程待在同一个页面里，靠点侧边栏"上传"按钮做页内跳转，从来不整页刷新，
@@ -195,8 +225,8 @@ async function isCleanUploadPage(page) {
 // 真正的根因是旧的 execCommand 清空标题路径破坏了 Draft.js 状态，见上面 fillCaption
 // 的注释。少刷新这件事本身仍然值得保留，只是跟那个崩溃无关。）
 // 每一轮都重新安装页面助手，更新配置并清除上一轮的商品挂载确认记录。
-async function ensureOnUploadPage(page, log) {
-  if (await isCleanUploadPage(page)) {
+async function ensureOnUploadPage(page, log, filename) {
+  if (await isCleanUploadPage(page, filename)) {
     log.info('页面已经是干净的上传页，不用整页刷新');
     return;
   }
@@ -213,17 +243,21 @@ export async function runOneUploadCycle({ page, account, item, config, log, befo
 }
 
 async function performUploadCycle({ page, account, item, config, log, beforeUpload, beforePublishClick }) {
-  await ensureOnUploadPage(page, log);
+  await ensureOnUploadPage(page, log, item.filename);
 
   const absolutePath = resolveItemPath(account.videoFolder, item);
   log.info(`开始处理: ${item.relativePath} -> 商品ID ${item.productId}`);
 
-  const fileInput = await waitForVideoInput(page, log);
-  // 等待控件期间可能重新加载过页面，确认就绪后再安装助手。
-  await page.evaluate(installTkqInPage, config);
-  // 时间节点限制的是开始上传，不是完成时间；放行后仍必须经过后面的全部安全检查。
-  if (beforeUpload) await beforeUpload();
-  await selectVideoFile({ page, fileInput, absolutePath, filename: item.filename, log });
+  const fileInput = await waitForVideoInput(page, log, item.filename);
+  try {
+    // 等待控件期间可能重新加载过页面，确认就绪后再安装助手。
+    await page.evaluate(installTkqInPage, config);
+    // 时间节点限制的是开始上传，不是完成时间；放行后仍必须经过后面的全部安全检查。
+    if (beforeUpload) await beforeUpload();
+    await selectVideoFile({ page, fileInput, absolutePath, filename: item.filename, log });
+  } finally {
+    await fileInput.dispose().catch(() => {});
+  }
 
   await humanDelay(1500, 3000);
   await page.evaluate(([filename]) => window.__tkq.waitForUploadComplete(filename), [item.filename]);

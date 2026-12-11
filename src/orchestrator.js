@@ -454,6 +454,15 @@ async function handleAccountError(account, settings, err, log) {
   }
 
   const state = getState(account.name);
+  if (verdict.code === 'bitbrowser_memory_pressure') {
+    const now = Date.now();
+    state.retryAt = Number.isFinite(err.retryAt) ? Math.max(now + 1000, err.retryAt) : now + 120000;
+    state.retryCode = verdict.code;
+    state.lastError = verdict.reason;
+    setState(account.name, state);
+    log.warn(`等待电脑释放内存，约 ${fmtMinutes(state.retryAt - now)} 分钟后再试，不计账号失败次数`);
+    return;
+  }
   const failures = (state.consecutiveFailures || 0) + 1;
 
   if (failures > limit) {
@@ -469,6 +478,7 @@ async function handleAccountError(account, settings, err, log) {
   const delay = retryDelayMs(failures, backoff);
   state.consecutiveFailures = failures;
   state.retryAt = Date.now() + delay;
+  state.retryCode = '';
   state.lastError = verdict.reason;
   setState(account.name, state);
   log.warn(`看起来是临时问题，${fmtMinutes(delay)} 分钟后自动重试（第 ${failures}/${limit} 次），暂时不打扰你`);

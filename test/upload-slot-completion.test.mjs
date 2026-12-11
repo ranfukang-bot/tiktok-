@@ -13,7 +13,7 @@ async function cycle({ expiredBeforeUpload = false, unsafe = false, uncertain = 
   const realTimer = globalThis.setTimeout;
   globalThis.setTimeout = (fn) => { queueMicrotask(fn); return 0; };
   const input = {
-    first() { return this; }, async waitFor() {},
+    asElement() { return this; }, async dispose() {},
     async setInputFiles() {
       events.push('upload'); now = slot.endMs + 3000;
       if (uploadFails) throw new Error('upload failed');
@@ -21,7 +21,7 @@ async function cycle({ expiredBeforeUpload = false, unsafe = false, uncertain = 
     },
   };
   const page = {
-    on() {}, url: () => 'https://www.tiktok.com/tiktokstudio/upload', locator: () => input,
+    on() {}, url: () => 'https://www.tiktok.com/tiktokstudio/upload',
     async bringToFront() {}, mouse: { async move() {}, async click() {} },
     async evaluate(fn) {
       if (fn === installTkqInPage) return;
@@ -44,6 +44,7 @@ async function cycle({ expiredBeforeUpload = false, unsafe = false, uncertain = 
     },
     async waitForURL() { if (uncertain) throw new Error('confirmation timeout'); },
     async waitForFunction(fn, args, options) {
+      if (args.includes('video/*')) return input;
       assert.equal(options.timeout, UPLOAD_RECEIPT_TIMEOUT_MS, '接收核验容纳视频初始化延迟，但仍有上限');
       if (await this.evaluate(fn, args) !== true) throw new Error('receipt timeout');
       return { async dispose() {} };

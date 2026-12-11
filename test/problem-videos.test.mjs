@@ -52,8 +52,12 @@ async function fixture(t, options = {}) {
     update: values => setState(account.name, { ...state(), ...values }),
     add: (...names) => names.forEach(name => fs.writeFileSync(path.join(account.videoFolder, name), name)),
     has: name => fs.existsSync(path.join(account.videoFolder, name)),
-    async run(message, { attempted = false, moveOptions, accounts = [account], beforeUploadCheck, onWait, afterPublishClick } = {}) {
-      await tick(settings, accounts, adapters, {
+    async run(message, { attempted = false, moveOptions, accounts = [account], beforeUploadCheck, onWait, afterPublishClick,
+      startError = null } = {}) {
+      const currentAdapters = startError ? new Map([['fake', {
+        async startProfile() { starts++; throw startError; },
+      }]]) : adapters;
+      await tick(settings, accounts, currentAdapters, {
         connectBrowser: async () => {
           connects++;
           const page = { url: () => '/tiktokstudio/upload' };
@@ -122,6 +126,35 @@ test('未配置、非目标错误、以及发布后出错均保留原文件', as
     assert.deepEqual(f.journal(), []);
     assert.equal(f.stops(), 0);
   }
+});
+
+test('比特内存不足只等待，不消耗失败次数、视频、节点或额度，等待后可恢复', async t => {
+  let now = Date.UTC(2026, 10, 10, 10, 30);
+  t.mock.method(Date, 'now', () => now);
+  const f = await fixture(t, { retryBackoffMs: [1000],
+    postingSlots: { enabled: true, slots: [{ start: '10:00', end: '11:00' }] } });
+  f.add('123.mp4');
+  f.update({ consecutiveFailures: 1 });
+  const error = Object.assign(new Error('比特浏览器因电脑内存使用率过高暂停开新窗口'), {
+    code: 'BITBROWSER_MEMORY_PRESSURE', retryAt: now + 120000,
+  });
+  await f.run(null, { startError: error });
+  assert.equal(f.state().retryAt, error.retryAt);
+  assert.equal(f.state().consecutiveFailures, 1);
+  assert.equal(f.state().paused, false);
+  assert.equal(f.has('123.mp4'), true);
+  assert.equal(f.state().publishedToday, 0);
+  assert.deepEqual(f.state().slotsUsedToday, []);
+  const { getStatus } = await f.load('controller.js');
+  assert.equal(getStatus().accounts[0].retryCode, 'bitbrowser_memory_pressure');
+  assert.deepEqual(f.uploads, []);
+  await f.run();
+  assert.equal(f.starts(), 1, '冷却期内不重新开窗');
+  now = error.retryAt;
+  await f.run();
+  assert.equal(f.state().retryCode, '');
+  assert.equal(f.state().publishedToday, 1);
+  assert.deepEqual(f.state().slotsUsedToday, ['10:00']);
 });
 
 test('同商品一起移走，不覆盖重名；有下一条时复用窗口', async t => {

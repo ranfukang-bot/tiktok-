@@ -13,6 +13,16 @@ export const BACKGROUND_SAFE_ARGS = [
   '--disable-background-timer-throttling',
 ];
 
+const memoryCooldowns = new Map();
+const MEMORY_COOLDOWN_MS = 2 * 60 * 1000;
+
+function memoryWaitError(retryAt, cause) {
+  const error = new Error('比特浏览器因电脑内存使用率过高暂停开新窗口。请关闭闲置的比特窗口或减少同时处理的账号数。此时尚未上传视频。', { cause });
+  error.code = 'BITBROWSER_MEMORY_PRESSURE';
+  error.retryAt = retryAt;
+  return error;
+}
+
 export function createBitBrowserAdapter(settings, { request = fetch, delay = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
   const baseUrl = (settings.baseUrl || 'http://127.0.0.1:54345').replace(/\/$/, '');
 
@@ -32,8 +42,15 @@ export function createBitBrowserAdapter(settings, { request = fetch, delay = ms 
     const json = await res.json();
     if (!json.success) {
       const error = new Error(`比特浏览器接口 ${pathname} 返回错误: ${json.msg || JSON.stringify(json)}`);
-      if (pathname === '/browser/open' && /Client network socket disconnected before secure TLS connection was established/i.test(json.msg || '')) {
-        error.code = 'BITBROWSER_START_TLS';
+      if (pathname === '/browser/open') {
+        if (/内存(?:使用率|占用(?:率)?)[^。\r\n]{0,30}(?:超[出过]|过高)|(?:insufficient|out of) memory|memory usage.{0,30}(?:exceed|too high)/i.test(json.msg || '')) {
+          const retryAt = Date.now() + MEMORY_COOLDOWN_MS;
+          memoryCooldowns.set(baseUrl, retryAt);
+          throw memoryWaitError(retryAt, error);
+        }
+        if (/Client network socket disconnected before secure TLS connection was established/i.test(json.msg || '')) {
+          error.code = 'BITBROWSER_START_TLS';
+        }
       }
       throw error;
     }
@@ -120,6 +137,9 @@ export function createBitBrowserAdapter(settings, { request = fetch, delay = ms 
       if (existing) return existing;
       let data;
       for (let attempt = 0; attempt < 3; attempt++) {
+        const blockedUntil = memoryCooldowns.get(baseUrl);
+        if (blockedUntil > Date.now()) throw memoryWaitError(blockedUntil);
+        memoryCooldowns.delete(baseUrl);
         try { data = await post('/browser/open', { id, args: BACKGROUND_SAFE_ARGS }); break; }
         catch (err) {
           if (/没有找到相应数据/.test(err.message)) throw await explainOpenFailure(account, err);

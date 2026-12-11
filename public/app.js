@@ -199,7 +199,8 @@ function renderAccounts() {
       stateHtml = `<span class="state paused">已暂停</span>`;
       edge = 'bad';
     } else if (runtime.retryAt && runtime.retryAt > Date.now()) {
-      stateHtml = `<span class="state processing">重试中 ${fmtRemaining(runtime.retryAt - Date.now())}</span>`;
+      const retryLabel = runtime.retryCode === 'bitbrowser_memory_pressure' ? '等待释放内存' : '重试中';
+      stateHtml = `<span class="state processing">${retryLabel} ${fmtRemaining(runtime.retryAt - Date.now())}</span>`;
       edge = 'warn';
     } else if (runtime.quotaExhausted) {
       const tz = runtime.timezone || 'Asia/Jakarta';
@@ -279,7 +280,7 @@ function renderAccounts() {
       <div class="actions">${actions.join('')}</div>
       ${runtime && runtime.paused && runtime.pauseReason ? `<div class="reason">${escapeHtml(runtime.pauseReason)}</div>` : ''}
       ${runtime && !runtime.paused && runtime.retryAt && runtime.retryAt > Date.now() && runtime.lastError
-        ? `<div class="reason" style="color:var(--amber);background:var(--amber-bg);border-color:color-mix(in srgb, var(--amber) 20%, transparent);">上次失败（已自动重试 ${runtime.consecutiveFailures} 次）：${escapeHtml(runtime.lastError)}</div>`
+        ? `<div class="reason" style="color:var(--amber);background:var(--amber-bg);border-color:color-mix(in srgb, var(--amber) 20%, transparent);">${runtime.retryCode === 'bitbrowser_memory_pressure' ? '比特浏览器暂缓开窗：' : `上次失败（已自动重试 ${runtime.consecutiveFailures} 次）：`}${escapeHtml(runtime.lastError)}</div>`
         : ''}
     `;
     groups.get(phoneGroupOf(account)).appendChild(card);

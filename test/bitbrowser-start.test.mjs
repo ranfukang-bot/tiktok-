@@ -4,9 +4,9 @@ import { createBitBrowserAdapter } from '../src/browserAdapters/bitbrowser.js';
 
 const tls = 'Client network socket disconnected before secure TLS connection was established';
 const response = data => ({ ok: true, async json() { return data; } });
-function fixture(handler) {
+function fixture(handler, baseUrl = 'http://127.0.0.1:54345') {
   const calls = [], delays = [];
-  const adapter = createBitBrowserAdapter({ baseUrl: 'http://127.0.0.1:54345' }, {
+  const adapter = createBitBrowserAdapter({ baseUrl }, {
     async request(url, options) {
       const call = { url, body: options.body ? JSON.parse(options.body) : null };
       calls.push(call);
@@ -72,4 +72,29 @@ test('端口映射过期或无效不会被当作启动成功', async () => {
     });
     assert.equal((await f.adapter.startProfile({browserId:'mine'})).wsEndpoint,'ws://local/new');
   }
+});
+
+test('内存不足时同一比特客户端暂缓开新窗口，已有窗口仍可复用', async t => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  let memoryAvailable = false;
+  const baseUrl = 'http://127.0.0.1:54346';
+  const behavior = ({ url }) => {
+    if (url.endsWith('/browser/ports')) return { success: true, data: { running: 1234 } };
+    if (url.endsWith('/json/version')) return { webSocketDebuggerUrl: 'ws://127.0.0.1:1234/test' };
+    return memoryAvailable ? { success: true, data: { ws: 'ws://local/test' } }
+      : { success: false, msg: '窗口 139 启动失败，内存使用率超出 95%' };
+  };
+  const first = fixture(behavior, baseUrl);
+  await assert.rejects(first.adapter.startProfile({ browserId: 'first' }),
+    err => err.code === 'BITBROWSER_MEMORY_PRESSURE' && err.retryAt === 121000 && /尚未上传/.test(err.message));
+  assert.equal(first.calls.filter(call => call.url.endsWith('/browser/open')).length, 1);
+  const next = fixture(behavior, baseUrl);
+  await assert.rejects(next.adapter.startProfile({ browserId: 'next' }),
+    err => err.code === 'BITBROWSER_MEMORY_PRESSURE' && err.retryAt === 121000);
+  assert.equal(next.calls.filter(call => call.url.endsWith('/browser/open')).length, 0);
+  assert.equal((await next.adapter.startProfile({ browserId: 'running' })).reused, true);
+  memoryAvailable = true;
+  now = 121000;
+  assert.equal((await next.adapter.startProfile({ browserId: 'next' })).wsEndpoint, 'ws://local/test');
 });

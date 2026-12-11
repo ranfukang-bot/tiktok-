@@ -28,6 +28,7 @@ function defaultState() {
     consecutiveProductMoves: [],
     // 下次自动重试的时间；没在重试等待中就是 null
     retryAt: null,
+    retryCode: '',
     lastError: '',
     // 这次暂停是否已经推送过通知，避免每轮循环重复轰炸
     notifiedForPause: false,
@@ -70,6 +71,7 @@ export function pause(accountName, reason, code = 'runtime') {
   state.pauseReason = reason || '自动发布已暂停';
   state.pauseCode = code;
   state.retryAt = null;
+  state.retryCode = '';
   setState(accountName, state);
   return state;
 }
@@ -82,6 +84,7 @@ export function resume(accountName) {
   state.consecutiveFailures = 0;
   state.consecutiveProductMoves = [];
   state.retryAt = null;
+  state.retryCode = '';
   state.lastError = '';
   state.notifiedForPause = false;
   setState(accountName, state);
@@ -94,6 +97,7 @@ export function clearFailures(accountName) {
   state.consecutiveFailures = 0;
   state.consecutiveProductMoves = [];
   state.retryAt = null;
+  state.retryCode = '';
   state.lastError = '';
   state.notifiedForPause = false;
   setState(accountName, state);
