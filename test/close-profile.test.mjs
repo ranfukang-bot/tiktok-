@@ -1,14 +1,3 @@
-// "发布成功之后关掉指纹浏览器窗口"的行为测试。
-//
-// 这里守的规则是【只有确认发布成功才关窗口】。
-// 第一版写错过：把关窗口放在 finally 里，成功失败都关，理由是"失败路径更费内存"。
-// 那是纯从省内存出发的想法，忽略了失败的意义——出错和结果不确定时，处理办法就是
-// 人打开这个号去看一眼(内容列表到底发出去没有、是不是哪个检查开关被关了)，
-// 窗口关掉就等于把人要看的东西收走了。
-//
-// 另外盯着一条实现细节：那个 finally 里不能出现 return——finally 里的 return 会
-// 吞掉正在往上抛的异常，报错就传不到上层，账号既不会暂停也不会通知。
-//
 // 用真实 Chromium 开一个带调试端口的空窗口冒充"指纹浏览器已经开好的环境"，
 // 适配器是假的(只记录调用次数)，不碰任何真实账号，也不需要连得上 TikTok。
 // 这个环境连不上 TikTok，所以每一轮都会走【失败路径】——正好是要测的那条。
@@ -83,16 +72,16 @@ function runOnce(settings, { stopThrows = false } = {}) {
   return tick(settings, [account], new Map([['fake', adapter]])).then(() => calls);
 }
 
-test('失败时不关窗口——人还要打开这个号去看', async () => {
+test('真实 CDP 上传失败后关掉该环境', async () => {
   const calls = await runOnce(SETTINGS);
   assert.equal(calls.start, 1, '应该开过窗口');
-  assert.equal(calls.stop, 0, '没确认发布成功就不能关，否则人被通知"去看一眼"却没得看');
+  assert.equal(calls.stop, 1);
 });
 
-test('显式关掉这个功能时，同样不关窗口', async () => {
+test('取消成功后关窗也不能留下出错窗口', async () => {
   const calls = await runOnce({ ...SETTINGS, closeProfileAfterCycle: false });
   assert.equal(calls.start, 1);
-  assert.equal(calls.stop, 0);
+  assert.equal(calls.stop, 1);
 });
 
 test('失败路径下报错必须能往上抛，不能被 finally 吞掉', async () => {
@@ -107,8 +96,29 @@ test('失败路径下报错必须能往上抛，不能被 finally 吞掉', async
   );
 });
 
+test('比特已开窗但缺少调试地址仍关窗，未开窗的启动失败不误关', async () => {
+  const { createBitBrowserAdapter } = await import('../src/browserAdapters/bitbrowser.js');
+  for (const opened of [true, false]) {
+    rmSync(STATE_FILE, { force: true });
+    const stops = [];
+    const adapter = createBitBrowserAdapter({}, {
+      async request(url, options) {
+        if (url.endsWith('/browser/close')) stops.push(JSON.parse(options.body).id);
+        const success = !url.endsWith('/browser/open') || opened;
+        return { ok: true, json: async () => ({ success, data: {}, msg: '开窗失败' }) };
+      },
+    });
+    await tick(SETTINGS, [{ ...account, browserId: 'mine' }], new Map([['fake', adapter]]));
+    assert.deepEqual(stops, opened ? ['mine'] : []);
+    assert.ok(JSON.parse(readFileSync(STATE_FILE, 'utf-8')).lastError);
+  }
+});
+
 test('关窗口失败不能把整条流程带崩', async () => {
-  // 即使这一轮不会关窗口，stopProfile 抛错的分支也不该影响流程
   const calls = await runOnce({ ...SETTINGS }, { stopThrows: true });
   assert.equal(calls.start, 1);
+  assert.equal(calls.stop, 1);
+  const state = JSON.parse(readFileSync(STATE_FILE, 'utf-8'));
+  assert.ok(state.lastError);
+  assert.doesNotMatch(state.lastError, /比特浏览器没响应/);
 });

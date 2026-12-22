@@ -98,3 +98,33 @@ test('内存不足时同一比特客户端暂缓开新窗口，已有窗口仍�
   now = 121000;
   assert.equal((await next.adapter.startProfile({ browserId: 'next' })).wsEndpoint, 'ws://local/test');
 });
+
+test('只关闭目标环境，等比特端口消失才让出名额', async () => {
+  let checks = 0;
+  const f = fixture(({ url }) => url.endsWith('/browser/close')
+    ? { success: true }
+    : { success: true, data: ++checks < 3 ? { mine: 1234, other: 2345 } : { other: 2345 } });
+  await f.adapter.stopProfile({ browserId: 'mine' });
+  assert.deepEqual(f.calls[0].body, { id: 'mine' });
+  assert.equal(checks, 3);
+  assert.deepEqual(f.delays, [500, 1500]);
+});
+
+test('比特关窗回执成功但仍在运行则报错，补关时已退出则释放', async () => {
+  let open = true;
+  const f = fixture(({ url }) => url.endsWith('/browser/close')
+    ? { success: open, msg: '窗口已关闭' }
+    : { success: true, data: open ? { mine: 1234 } : {} });
+  await assert.rejects(f.adapter.stopProfile({ browserId: 'mine' }), /仍报告/);
+  open = false;
+  await f.adapter.stopProfile({ browserId: 'mine' });
+});
+
+test('比特老版本无法查询端口时，以关窗接口结果为准', async () => {
+  let closed = false;
+  const f = fixture(({ url }) => url.endsWith('/browser/close')
+    ? { success: closed, msg: '关闭失败' } : { success: false, msg: 'unsupported' });
+  await assert.rejects(f.adapter.stopProfile({ browserId: 'mine' }), /关闭失败/);
+  closed = true;
+  await f.adapter.stopProfile({ browserId: 'mine' });
+});

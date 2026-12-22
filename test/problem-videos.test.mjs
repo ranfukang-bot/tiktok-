@@ -104,6 +104,7 @@ for (const [message, label] of errors) {
     assert.equal(csv.trimEnd().split('\r\n').length, 2);
     assert.ok(csv.includes(`"账号:甲","手机,甲","${label}","123","123.mp4"`));
     const { getStatus } = await f.load('controller.js');
+    assert.equal(getStatus().profileClosePolicy, 'close-before-retry-v1');
     assert.equal(getStatus().productIssuePolicy, 'move-aside-v2');
     assert.equal(getStatus().accounts[0].movedToday, 1);
   });
@@ -122,10 +123,19 @@ test('未配置、非目标错误、以及发布后出错均保留原文件', as
     await f.run(message, { attempted });
     assert.equal(f.state().paused, true);
     assert.equal(f.state().pauseCode, code);
+    if (attempted) assert.equal(f.state().pendingIndex, 0);
     assert.equal(f.has('123.mp4'), true);
     assert.deepEqual(f.journal(), []);
-    assert.equal(f.stops(), 0);
+    assert.equal(f.stops(), 1);
   }
+});
+
+test('关闭成功后关窗选项：发布成功仍按设置保留窗口', async t => {
+  const f = await fixture(t, { closeProfileAfterCycle: false });
+  f.add('123.mp4');
+  await f.run();
+  assert.equal(f.state().publishedToday, 1);
+  assert.equal(f.stops(), 0);
 });
 
 test('比特内存不足只等待，不消耗失败次数、视频、节点或额度，等待后可恢复', async t => {
@@ -205,12 +215,13 @@ test('第一条开始上传前过点，安静跳过，不移动、不暂停', as
   f.add('123.mp4');
   await f.run(errors[0][0], { beforeUploadCheck() { now = Date.UTC(2026, 10, 10, 11, 1); } });
   assert.deepEqual(f.uploads, []);
+  assert.equal(f.stops(), 1);
   assert.equal(f.has('123.mp4'), true);
   assert.equal(f.state().paused, false);
   assert.equal(f.state().consecutiveFailures, 0);
 });
 
-test('补发遇到检查超时，按原规则退避并保留窗口', async t => {
+test('补发遇到检查超时，关闭窗口并按原规则退避', async t => {
   const f = await fixture(t);
   f.add('123.mp4', '456.mp4');
   await f.run(item => item.productId === '123' ? errors[0][0] : '审核等待超时（可重试）：检查还在运行');
@@ -219,7 +230,7 @@ test('补发遇到检查超时，按原规则退避并保留窗口', async t => 
   assert.equal(f.state().paused, false);
   assert.equal(f.state().consecutiveFailures, 1);
   assert.ok(f.state().retryAt > Date.now());
-  assert.equal(f.stops(), 0);
+  assert.equal(f.stops(), 1);
   assert.equal(f.starts(), 1);
 });
 
@@ -319,7 +330,7 @@ test('第三个不同商品才暂停通知，成功发布和手动继续清零',
   await f.run(errors[0][0]);
   assert.deepEqual(f.state().consecutiveProductMoves, ['123', '234']);
   assert.equal(f.starts(), starts + 1);
-  assert.equal(f.stops(), 1);
+  assert.equal(f.stops(), 2);
   assert.equal(f.has('345.mp4'), true);
   assert.equal(f.state().pauseCode, 'product_move_breaker');
   assert.equal(notices.length, 1);

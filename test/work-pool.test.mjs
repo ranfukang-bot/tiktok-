@@ -94,3 +94,76 @@ test('工作池按当前节点截止时间排序，未到点账号仍同步库�
     assert.equal(getState('not-due').items.length,1);
   } finally {adapter.release(); await delay(30);Date.now=originalNow;cleanup(f.root);}
 });
+
+test('3 个名额、9 个账号轮流失败：先关再补位，重试到点重新开，关不掉仍占名额', async t => {
+  const f = fixture();
+  t.after(() => cleanup(f.root));
+  const { tickAll, isAccountProcessing } = await f.load('orchestrator.js');
+  const { getState } = await f.load('stateStore.js');
+  const accounts = Array.from({ length: 9 }, (_, i) => f.account('窗口' + i));
+  const settings = { ...f.settings, concurrency: 3, retryBackoffMs: [60000], deleteAfterPublish: false };
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const started = [], open = new Set();
+  let peak = 0, allowClose = false, success = false, release;
+  const hold = new Promise(resolve => { release = resolve; });
+  const adapter = {
+    async startProfile({ name }) {
+      open.add(name);
+      started.push(name);
+      peak = Math.max(peak, open.size);
+      return { wsEndpoint: name };
+    },
+    async stopProfile({ name }) {
+      if (name === '窗口0' && !allowClose) throw new Error('比特关窗暂时失败');
+      await hold;
+      open.delete(name);
+    },
+  };
+  const runtime = {
+    adapters: new Map([['fake', adapter]]),
+    async connectBrowser(name) {
+      if (!success && name === '窗口1') throw new Error('ECONNRESET');
+      return { contexts: () => [{ pages: () => [{ url: () => '/tiktokstudio/upload' }] }], async close() {} };
+    },
+    async uploadCycle({ beforePublishClick }) {
+      if (!success) throw new Error('审核等待超时（可重试）：测试');
+      await beforePublishClick();
+      return { published: true };
+    },
+  };
+  const scan = () => tickAll(settings, accounts, { runtime });
+  async function idle() {
+    for (let i = 0; i < 100 && accounts.some(a => isAccountProcessing(a.name)); i++) await delay(10);
+    assert.ok(accounts.every(a => !isAccountProcessing(a.name)));
+  }
+  await scan();
+  await scan();
+  assert.equal(started.length, 3, '关窗未完成时不能提前补位');
+  release();
+  await idle();
+  assert.deepEqual([...open], ['窗口0']);
+  assert.match(getState('窗口0').lastError, /审核等待超时/);
+  assert.match(getState('窗口1').lastError, /ECONNRESET/);
+  for (const expected of [5, 7, 9]) {
+    await scan();
+    await idle();
+    assert.equal(started.length, expected);
+    assert.deepEqual([...open], ['窗口0']);
+  }
+  allowClose = true;
+  await scan();
+  await idle();
+  assert.equal(open.size, 0);
+  assert.equal(started.length, 9, '等待重试期间只补关，不重新发布');
+  assert.equal(peak, 3);
+  assert.equal(getState('窗口0').consecutiveFailures, 1);
+  now = getState('窗口0').retryAt;
+  success = true;
+  await scan();
+  await idle();
+  assert.deepEqual(started.slice(9), ['窗口0', '窗口1', '窗口2']);
+  assert.equal(getState('窗口0').publishedToday, 1);
+  assert.equal(getState('窗口0').consecutiveFailures, 0);
+  assert.equal(open.size, 0);
+});

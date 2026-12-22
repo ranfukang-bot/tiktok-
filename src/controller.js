@@ -135,7 +135,7 @@ export function getStatus() {
   } catch (err) {
     settingsError = err.message;
   }
-  return { running, lastTickAt, lastTickError, settingsError, accounts, productIssuePolicy: 'move-aside-v2', slotCompletionPolicy: 'finish-started-upload', schedulerPolicy: 'single-flight-v1', uploadSelectionPolicy: 'match-video-accept-v3', checksRecoveryPolicy: 'content-ready-fallback-v1', pageLogPolicy: 'polled-buffer-v1' };
+  return { running, lastTickAt, lastTickError, settingsError, accounts, productIssuePolicy: 'move-aside-v2', slotCompletionPolicy: 'finish-started-upload', schedulerPolicy: 'single-flight-v1', profileClosePolicy: 'close-before-retry-v1', uploadSelectionPolicy: 'match-video-accept-v3', checksRecoveryPolicy: 'content-ready-fallback-v1', pageLogPolicy: 'polled-buffer-v1' };
 }
 
 export async function resolveUncertain(accountName, decision) {

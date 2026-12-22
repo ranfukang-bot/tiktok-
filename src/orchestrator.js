@@ -44,6 +44,37 @@ function randomInterval(min, max) {
 
 const processingAccounts = new Set();
 const activeSlots = new Map();
+// 一个环境只能有一个使用者。关窗失败后保留原环境和适配器，不用可能已修改的账号配置补关。
+const activeProfiles = new Set();
+const pendingClosures = new Map();
+
+function profileKey(account) {
+  const id = { bitbrowser: account.browserId, adspower: account.profileId, hubstudio: account.containerCode }[account.browser];
+  return JSON.stringify([account.browser, id || account.name]);
+}
+
+async function closeProfile(key, entry) {
+  const { account, adapter, log } = entry;
+  entry.closing = true;
+  try {
+    await adapter.stopProfile(account);
+    pendingClosures.delete(key);
+    log.info('已关闭该账号的指纹浏览器窗口，释放内存');
+  } catch (err) {
+    pendingClosures.set(key, entry);
+    log.warn(`关窗失败，保留并发名额，下轮扫描再关，请检查指纹浏览器：${err.message}`);
+  } finally {
+    entry.closing = false;
+  }
+}
+
+function retryPendingClosures() {
+  for (const [key, entry] of pendingClosures) {
+    // 只重试关窗，不重跑发布，也不阻塞其他空闲名额。
+    if (!entry.closing && !activeProfiles.has(key)) void closeProfile(key, entry);
+  }
+}
+
 // 发布期间记录"最前面的窗口"每次变化（只在 Windows 上），用来查到底是谁把游戏切出去。
 const foregroundWatch = createForegroundWatch({ fallbackLog: createLogger('调度器') });
 export function isAccountProcessing(name) {
@@ -189,12 +220,18 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
   const timezone = resolveTimezone(settings, account);
   if (eligibleVideo(getState(account.name), settings, account, timezone) < 0) return;
 
-  const { wsEndpoint, reused } = await adapter.startProfile(account);
-  if (reused) log.info('已复用本账号正在运行的浏览器环境，跳过重复启动');
-  const browser = await connectBrowser(wsEndpoint);
-  let closeWindow = false;
+  const key = profileKey(account);
+  if (activeProfiles.has(key) || pendingClosures.has(key)) return;
+  activeProfiles.add(key);
+  let browser;
+  let opened = false;
+  let published = false;
   let moved = null;
   try {
+    const { wsEndpoint, reused } = await adapter.startProfile(account);
+    opened = true;
+    if (reused) log.info('已复用本账号正在运行的浏览器环境，跳过重复启动');
+    browser = await connectBrowser(wsEndpoint);
     const page = await findOrOpenStudioPage(browser);
     const config = {
       text: resolveText(settings, account),
@@ -206,10 +243,7 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
       const state = getState(account.name);
       if (state.paused || Number.isInteger(state.pendingIndex)) break;
       const eligibleIndex = eligibleVideo(state, settings, account, timezone);
-      if (eligibleIndex < 0) {
-        closeWindow = Boolean(moved);
-        break;
-      }
+      if (eligibleIndex < 0) break;
 
       const nextIdx = state.doneIndex + 1;
       // 提到待发队首，不能把跳过的库存标成已发布。
@@ -268,17 +302,13 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
         moved = outcome;
         const current = getState(account.name);
         if (current.paused || Number.isInteger(current.pendingIndex)) break;
-        if (eligibleVideo(current, settings, account, timezone) < 0) {
-          closeWindow = true;
-          break;
-        }
+        if (eligibleVideo(current, settings, account, timezone) < 0) break;
         if (shouldContinue()) await waitBetweenVideos(randomInterval(10000, 30000));
         continue;
       }
 
       const latest = getState(account.name);
       if (result.published) {
-        closeWindow = true;
         latest.doneIndex = nextIdx;
         // 在清掉 pendingSince 之前按实际发布尝试日期记账，跨午夜确认不扣新一天额度。
         const countedToday = recordConfirmedQuota(latest, timezone, Date.now(), item.productId);
@@ -294,6 +324,7 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
         latest.pendingSlot = null;
         setState(account.name, latest);
         clearFailures(account.name);
+        published = true;
 
         const dailyLimit = resolveDailyLimit(settings, account);
         if (!hasQuotaRemaining(latest, dailyLimit)) {
@@ -321,21 +352,17 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
       }
       break; // 一轮最多确认发布一条。
     }
+  } catch (err) {
+    // 比特已成功开窗但没有返回调试地址，仍须回收这个窗口。
+    if (err.profileOpened) opened = true;
+    throw err;
   } finally {
-    // 断开 CDP 后，仅在发布成功或移完没有可发视频时关闭窗口。
-    await browser.close().catch(() => {});
-    if (settings.closeProfileAfterCycle !== false) {
-      if (!closeWindow) {
-        log.info('这一轮没有确认发布成功，保留指纹浏览器窗口，方便你打开看一眼');
-      } else {
-        try {
-          await adapter.stopProfile(account);
-          log.info('已关闭该账号的指纹浏览器窗口，释放内存');
-        } catch (err) {
-          log.warn(`关闭指纹浏览器环境失败：${err.message}`);
-        }
-      }
+    // CDP 断开不会退出指纹浏览器。失败、暂停和跳过都要先关窗再让出名额。
+    try { await browser?.close(); } catch (err) { log.warn(`断开浏览器连接失败：${err.message}`); }
+    if (opened && (!published || settings.closeProfileAfterCycle !== false)) {
+      await closeProfile(key, { account, adapter, log });
     }
+    activeProfiles.delete(key);
   }
 }
 
@@ -486,6 +513,7 @@ async function handleAccountError(account, settings, err, log) {
 
 // 同一批次内的账号各自独立(各自的浏览器环境、各自的状态文件)，可以放心并发跑。
 export async function tick(settings, accounts, adapters, runtime) {
+  retryPendingClosures();
   flushMovedVideoCsv(createLogger('问题视频'));
   await Promise.all(accounts.map((account) => tickAccount(settings, account, adapters, { accounts, runtime })));
 }
@@ -562,11 +590,12 @@ export async function tickAll(settings, accounts, options = {}) {
   }
 }
 
-async function scanAndDispatch(settings, accounts, { shouldContinue = () => true } = {}) {
+async function scanAndDispatch(settings, accounts, { shouldContinue = () => true, runtime } = {}) {
   if (!shouldContinue()) return;
+  retryPendingClosures();
   flushMovedVideoCsv(createLogger('问题视频'));
   await runInbox(settings, accounts);
-  const adapters = buildAdapters(settings, accounts);
+  const adapters = runtime?.adapters ?? buildAdapters(settings, accounts);
   const candidates = [];
   for (const account of accounts) {
     if (!shouldContinue()) return;
@@ -613,9 +642,9 @@ async function scanAndDispatch(settings, accounts, { shouldContinue = () => true
   candidates.sort((a, b) => a.endMs - b.endMs);
   const concurrency = Math.max(1, Math.floor(Number(settings.concurrency) || 1));
   for (const { account } of candidates) {
-    if (!shouldContinue() || processingAccounts.size >= concurrency) break;
+    if (!shouldContinue() || processingAccounts.size + pendingClosures.size >= concurrency) break;
     // tickAccount 在第一个 await 前占锁。异常兜底，后台任务不能产生未处理拒绝。
-    void tickAccount(settings, account, adapters, { folderSynced: true, accounts, shouldContinue }).catch(err => {
+    void tickAccount(settings, account, adapters, { folderSynced: true, accounts, shouldContinue, runtime }).catch(err => {
       createLogger(account.name).error(`账号处理收尾失败：${err.message}`);
     });
   }

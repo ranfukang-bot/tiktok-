@@ -156,13 +156,27 @@ export function createBitBrowserAdapter(settings, { request = fetch, delay = ms 
       }
       const wsEndpoint = data?.ws || (data?.http ? `http://${data.http}` : null);
       if (!wsEndpoint) {
-        throw new Error(`比特浏览器打开环境 ${id} 成功，但没有返回ws/http调试地址，实际返回: ${JSON.stringify(data)}`);
+        const error = new Error(`比特浏览器打开环境 ${id} 成功，但没有返回ws/http调试地址，实际返回: ${JSON.stringify(data)}`);
+        error.profileOpened = true;
+        throw error;
       }
       return { wsEndpoint };
     },
 
     async stopProfile(account) {
-      await post('/browser/close', { id: account.browserId });
+      const id = account.browserId;
+      let failure;
+      try { await post('/browser/close', { id }, 15000); }
+      catch (err) { failure = err; }
+      // 部分版本先接受关闭请求，再异步退出。只核对当前环境，旧版无端口查询时以关闭响应为准。
+      for (const ms of [0, 500, 1500]) {
+        if (ms) await delay(ms);
+        const ports = await post('/browser/ports', {}, 5000).catch(() => null);
+        if (!ports || typeof ports !== 'object' || Array.isArray(ports)) break;
+        if (!Object.hasOwn(ports, id)) return;
+        failure ??= new Error('比特浏览器仍报告该窗口正在运行');
+      }
+      if (failure) throw failure;
     },
 
     // 供网页控制台"从比特浏览器读取环境列表"按钮使用，最多翻5页（500个）。
