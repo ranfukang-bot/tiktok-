@@ -11,7 +11,7 @@ import {
 } from './config.js';
 import { createAdapter } from './browserAdapters/index.js';
 import { createLogger } from './logger.js';
-import { getState, setState, pause, clearFailures } from './stateStore.js';
+import { getState, setState, pause, clearFailures, videoSnapshot } from './stateStore.js';
 import { scanDirectory, syncFilesIntoQueue, deletePublishedFile } from './folderScanner.js';
 import { runOneUploadCycle } from './browser/tiktokStudio.js';
 import { classifyError, retryDelayMs, maxRetries, productIssueReason } from './errorPolicy.js';
@@ -86,13 +86,16 @@ function fmtMinutes(ms) {
 }
 
 // 真正需要人来处理时才走这里：暂停账号 + 推送通知（每次暂停只推一条）
-async function pauseAndNotify(account, settings, { reason, code, log, howToFix }) {
-  const state = pause(account.name, reason, code);
+async function pauseAndNotify(account, settings, { reason, code, log, howToFix, item }) {
+  const state = pause(account.name, reason, code, item);
   // 具体错误内容由调用方负责打印，这里只说明"停了、需要人管"，避免同一段长报错刷两遍
-  log.warn('已暂停该账号，需要你处理');
+  const video = state.failedVideo?.relativePath;
+  log.warn(video ? `已暂停该账号，需要你处理，视频：${video}` : '已暂停该账号，需要你处理');
 
   if (state.notifiedForPause) return;
-  const lines = [`账号：${account.name}`, '', reason];
+  const lines = [`账号：${account.name}`];
+  if (video) lines.push(`视频：${video}`);
+  lines.push('', reason);
   if (howToFix) lines.push('', `怎么处理：${howToFix}`);
   const result = await notify(
     settings,
@@ -161,7 +164,8 @@ async function findOrOpenStudioPage(browser) {
   return pages[0] || (await ctx.newPage());
 }
 
-async function moveBeforePublish(account, settings, item, err, log, accounts, moveOptions) {
+async function moveBeforePublish(account, settings, attempt, err, log, accounts, moveOptions) {
+  const { item } = attempt;
   const reason = productIssueReason(err);
   if (err.publishAttempted !== false || !reason || !account.problemFolder?.trim()) return null;
   const fresh = getState(account.name);
@@ -186,11 +190,16 @@ async function moveBeforePublish(account, settings, item, err, log, accounts, mo
     if (ids.size >= limit) {
       const reason = `连续${limit}个不同商品挂车失败（没库存/找不到/不可用），更可能是橱窗没加载、挂车权限或页面问题，已停下。前面移走的视频在问题文件夹里。`;
       log.error(reason);
-      await pauseAndNotify(account, settings, { reason, code: 'product_move_breaker', log });
+      await pauseAndNotify(account, settings, { reason, code: 'product_move_breaker', item, log });
       return { paused: true };
     }
     const items = fresh.items.slice(fresh.doneIndex + 1).filter(video => video.productId === item.productId);
-    const moved = await moveProductVideos({ account, productId: item.productId, reason, items, validate, log }, moveOptions);
+    const moved = await moveProductVideos({
+      account, productId: item.productId, reason, items, validate, log,
+      // 同商品多条视频一起移走时，可能只有后面某个文件被占用。
+      onMoving: video => { attempt.item = video; },
+    }, moveOptions);
+    attempt.item = null;
     const state = getState(account.name);
     // 移动期间点了「继续」时尊重用户清零。
     if (JSON.stringify(state.consecutiveProductMoves) === JSON.stringify(fresh.consecutiveProductMoves)) {
@@ -213,7 +222,7 @@ function eligibleVideo(state, settings, account, timezone) {
   return nextPublishableIndex(state, timezone);
 }
 
-async function processAccountOnce(account, settings, adapter, log, slot, accounts, {
+async function processAccountOnce(account, settings, adapter, log, slot, accounts, attempt, {
   connectBrowser = (endpoint) => chromium.connectOverCDP(endpoint, cdpConnectOptions(endpoint)),
   uploadCycle = runOneUploadCycle, moveOptions, waitBetweenVideos = sleep,
 } = {}, shouldContinue = () => true) {
@@ -253,6 +262,7 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
       }
       setState(account.name, state);
       const item = state.items[nextIdx];
+      attempt.item = item;
       if (moved) {
         log.info(`已挪走 ${moved.filename}（${moved.label}），立刻在同一个窗口处理下一条：${item.relativePath}`);
       } else {
@@ -296,7 +306,7 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
       } catch (err) {
         // 点过发布的错误仍归为发布结果不确定，绝不移走视频。
         err.publishAttempted = publishAttempted;
-        const outcome = await moveBeforePublish(account, settings, item, err, log, accounts, moveOptions);
+        const outcome = await moveBeforePublish(account, settings, attempt, err, log, accounts, moveOptions);
         if (!outcome) throw err;
         if (outcome.paused) break;
         moved = outcome;
@@ -325,6 +335,7 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
         setState(account.name, latest);
         clearFailures(account.name);
         published = true;
+        attempt.item = null;
 
         const dailyLimit = resolveDailyLimit(settings, account);
         if (!hasQuotaRemaining(latest, dailyLimit)) {
@@ -345,7 +356,7 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
       } else {
         await pauseAndNotify(account, settings, {
           reason: '点击发布后没等到跳转，这一条到底发出去没有不确定，已停下等你确认（不会自动重试，避免同一条发两遍）',
-          code: 'uncertain_publish',
+          code: 'uncertain_publish', item,
           howToFix: '打开这个账号的指纹浏览器看一眼TikTok内容列表，然后在控制台网页上点"确认已发布"或"确认未发布，重试"',
           log,
         });
@@ -371,6 +382,8 @@ async function tickAccount(settings, account, adapters, { folderSynced = false, 
   if (processingAccounts.has(account.name)) return;
   processingAccounts.add(account.name);
   const log = createLogger(account.name);
+  // 每个并发任务单独跟踪。启动浏览器或扫目录失败时，还没有正在处理的视频。
+  const attempt = { item: null };
   let stopForegroundRecord = () => {};
   const alertMs = Number.isFinite(settings.cycleAlertMs) && settings.cycleAlertMs > 0
     ? settings.cycleAlertMs : DEFAULT_CYCLE_ALERT_MS;
@@ -439,7 +452,7 @@ async function tickAccount(settings, account, adapters, { folderSynced = false, 
     if (slot) activeSlots.set(account.name, slot);
     // 默认关闭：原因已查明（比特打开窗口那一刻抢前台），以后要排查时在 settings.json 设 "foregroundWatch": true。
     stopForegroundRecord = foregroundWatch.track(account.name, log, { enabled: settings.foregroundWatch === true });
-    await processAccountOnce(account, settings, adapter, log, slot, accounts, runtime, shouldContinue);
+    await processAccountOnce(account, settings, adapter, log, slot, accounts, attempt, runtime, shouldContinue);
   } catch (err) {
     // 开浏览器/等页面时过点、尚未上传：不计失败，留到下一节点；已上传的不走此分支。
     if (err.slotExpired) {
@@ -450,7 +463,7 @@ async function tickAccount(settings, account, adapters, { folderSynced = false, 
       log.info(err.message);
       return;
     }
-    await handleAccountError(account, settings, err, log);
+    await handleAccountError(account, settings, err, log, attempt.item);
   } finally {
     stopForegroundRecord();
     cycleWatchdog.stop();
@@ -460,9 +473,9 @@ async function tickAccount(settings, account, adapters, { folderSynced = false, 
 }
 
 // 出错之后的决策：自己重试，还是停下来叫人
-async function handleAccountError(account, settings, err, log) {
+async function handleAccountError(account, settings, err, log, item = null) {
   const verdict = classifyError(err, { publishAttempted: err.publishAttempted });
-  log.error(`出错: ${verdict.reason}`);
+  log.error(item ? `视频：${item.relativePath || item.filename}，出错：${verdict.reason}` : `出错: ${verdict.reason}`);
 
   const backoff = settings.retryBackoffMs;
   const limit = maxRetries(backoff);
@@ -476,11 +489,12 @@ async function handleAccountError(account, settings, err, log) {
     } else {
       howToFix = '这一条需要你人工看一眼再决定怎么处理，处理完在控制台网页上点"继续"';
     }
-    await pauseAndNotify(account, settings, { reason: verdict.reason, code: verdict.code, howToFix, log });
+    await pauseAndNotify(account, settings, { reason: verdict.reason, code: verdict.code, item, howToFix, log });
     return;
   }
 
   const state = getState(account.name);
+  state.failedVideo = videoSnapshot(item);
   if (verdict.code === 'bitbrowser_memory_pressure') {
     const now = Date.now();
     state.retryAt = Number.isFinite(err.retryAt) ? Math.max(now + 1000, err.retryAt) : now + 120000;
@@ -495,7 +509,7 @@ async function handleAccountError(account, settings, err, log) {
   if (failures > limit) {
     await pauseAndNotify(account, settings, {
       reason: `连续失败 ${failures} 次，已经自动重试过 ${limit} 次仍然不行，最后一次的错误是：${verdict.reason}`,
-      code: 'retry_exhausted',
+      code: 'retry_exhausted', item,
       howToFix: '看一下控制台网页底部的运行日志，找到反复失败的那一步；处理完点"继续"',
       log,
     });

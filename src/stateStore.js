@@ -30,6 +30,7 @@ function defaultState() {
     retryAt: null,
     retryCode: '',
     lastError: '',
+    failedVideo: null,
     // 这次暂停是否已经推送过通知，避免每轮循环重复轰炸
     notifiedForPause: false,
     // 每日发布额度：publishDayKey 是按配置时区算出来的"今天"(YYYY-MM-DD)，
@@ -65,11 +66,18 @@ export function setState(accountName, state) {
   writeFileSync(statePath(accountName), JSON.stringify(state, null, 2));
 }
 
-export function pause(accountName, reason, code = 'runtime') {
+// 保存失败当时的文件名和相对路径，不依赖之后可能被扫描、移走或重排的队列。
+export function videoSnapshot(item) {
+  if (!item?.filename) return null;
+  return { filename: item.filename, relativePath: item.relativePath || item.filename };
+}
+
+export function pause(accountName, reason, code = 'runtime', item = null) {
   const state = getState(accountName);
   state.paused = true;
   state.pauseReason = reason || '自动发布已暂停';
   state.pauseCode = code;
+  state.failedVideo = videoSnapshot(item);
   state.retryAt = null;
   state.retryCode = '';
   setState(accountName, state);
@@ -86,6 +94,7 @@ export function resume(accountName) {
   state.retryAt = null;
   state.retryCode = '';
   state.lastError = '';
+  state.failedVideo = null;
   state.notifiedForPause = false;
   setState(accountName, state);
   return state;
@@ -99,6 +108,7 @@ export function clearFailures(accountName) {
   state.retryAt = null;
   state.retryCode = '';
   state.lastError = '';
+  state.failedVideo = null;
   state.notifiedForPause = false;
   setState(accountName, state);
   return state;

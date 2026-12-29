@@ -109,6 +109,17 @@ function localTime(timezone, nowMs = Date.now()) {
   }
 }
 
+function videoErrorHtml(runtime) {
+  const video = runtime?.failedVideo;
+  if (!video?.filename) return '';
+  const label = runtime.pauseCode === 'uncertain_publish' ? '待确认视频' : '出错视频';
+  const dir = video.relativePath?.slice(0, video.relativePath.lastIndexOf('/') + 1);
+  return `<div class="failed-video">
+    <strong>${label}：<bdi>${escapeHtml(video.filename)}</bdi></strong>
+    <button type="button" data-action="copy-filename">复制文件名</button>
+  </div>${dir ? `<div class="failed-dir">子文件夹：${escapeHtml(dir)}</div>` : ''}`;
+}
+
 function renderAccounts() {
   // 状态每3秒刷新一次会重建整个列表。分组时区下拉框正在操作时跳过这一次，
   // 否则用户还在选时区，下拉框就被删掉重建、当场关闭。失去焦点后下一次刷新照常重画。
@@ -278,9 +289,9 @@ function renderAccounts() {
       </div>
       <div class="ac-path" title="${escapeAttr(account.videoFolder)}">${escapeHtml(account.videoFolder)}</div>
       <div class="actions">${actions.join('')}</div>
-      ${runtime && runtime.paused && runtime.pauseReason ? `<div class="reason">${escapeHtml(runtime.pauseReason)}</div>` : ''}
+      ${runtime && runtime.paused && runtime.pauseReason ? `<div class="reason">${videoErrorHtml(runtime)}${escapeHtml(runtime.pauseReason)}</div>` : ''}
       ${runtime && !runtime.paused && runtime.retryAt && runtime.retryAt > Date.now() && runtime.lastError
-        ? `<div class="reason" style="color:var(--amber);background:var(--amber-bg);border-color:color-mix(in srgb, var(--amber) 20%, transparent);">${runtime.retryCode === 'bitbrowser_memory_pressure' ? '比特浏览器暂缓开窗：' : `上次失败（已自动重试 ${runtime.consecutiveFailures} 次）：`}${escapeHtml(runtime.lastError)}</div>`
+        ? `<div class="reason" style="color:var(--amber);background:var(--amber-bg);border-color:color-mix(in srgb, var(--amber) 20%, transparent);">${videoErrorHtml(runtime)}${runtime.retryCode === 'bitbrowser_memory_pressure' ? '比特浏览器暂缓开窗：' : `上次失败（已自动重试 ${runtime.consecutiveFailures} 次）：`}${escapeHtml(runtime.lastError)}</div>`
         : ''}
     `;
     groups.get(phoneGroupOf(account)).appendChild(card);
@@ -301,6 +312,17 @@ document.getElementById('accounts-list').addEventListener('click', async (e) => 
   if (!btn) return;
   const action = btn.dataset.action;
   try {
+    if (action === 'copy-filename') {
+      const filename = btn.closest('.failed-video').querySelector('bdi').textContent;
+      try {
+        await navigator.clipboard.writeText(filename);
+        btn.textContent = '已复制';
+        setTimeout(() => { btn.textContent = '复制文件名'; }, 1500);
+      } catch {
+        window.prompt('请手动复制文件名', filename);
+      }
+      return;
+    }
     if (action === 'edit') {
       openAccountModal(Number(btn.dataset.idx));
       return;

@@ -112,6 +112,7 @@ export function syncFilesIntoQueue(state, records) {
     state.paused = false;
     state.pauseReason = '';
     state.pauseCode = '';
+    state.failedVideo = null;
     state.nextTime = Math.min(state.nextTime, Date.now());
   }
 

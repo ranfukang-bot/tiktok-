@@ -53,7 +53,7 @@ async function fixture(t, options = {}) {
     add: (...names) => names.forEach(name => fs.writeFileSync(path.join(account.videoFolder, name), name)),
     has: name => fs.existsSync(path.join(account.videoFolder, name)),
     async run(message, { attempted = false, moveOptions, accounts = [account], beforeUploadCheck, onWait, afterPublishClick,
-      startError = null } = {}) {
+      startError = null, uncertain = false } = {}) {
       const currentAdapters = startError ? new Map([['fake', {
         async startProfile() { starts++; throw startError; },
       }]]) : adapters;
@@ -74,7 +74,7 @@ async function fixture(t, options = {}) {
             afterPublishClick?.();
           }
           if (error) throw new Error(error);
-          return { published: true };
+          return uncertain ? { published: false, uncertain: true } : { published: true };
         },
         moveOptions,
       });
@@ -123,6 +123,7 @@ test('未配置、非目标错误、以及发布后出错均保留原文件', as
     await f.run(message, { attempted });
     assert.equal(f.state().paused, true);
     assert.equal(f.state().pauseCode, code);
+    assert.equal(f.state().failedVideo.filename, '123.mp4');
     if (attempted) assert.equal(f.state().pendingIndex, 0);
     assert.equal(f.has('123.mp4'), true);
     assert.deepEqual(f.journal(), []);
@@ -227,6 +228,7 @@ test('补发遇到检查超时，关闭窗口并按原规则退避', async t => 
   await f.run(item => item.productId === '123' ? errors[0][0] : '审核等待超时（可重试）：检查还在运行');
   assert.equal(f.has('123.mp4'), false);
   assert.equal(f.has('456.mp4'), true);
+  assert.equal(f.state().failedVideo.filename, '456.mp4');
   assert.equal(f.state().paused, false);
   assert.equal(f.state().consecutiveFailures, 1);
   assert.ok(f.state().retryAt > Date.now());
@@ -334,6 +336,8 @@ test('第三个不同商品才暂停通知，成功发布和手动继续清零',
   assert.equal(f.has('345.mp4'), true);
   assert.equal(f.state().pauseCode, 'product_move_breaker');
   assert.equal(notices.length, 1);
+  assert.ok(notices[0].text.includes('视频：345.mp4'));
+  assert.equal(f.state().failedVideo.filename, '345.mp4');
   assert.match(notices[0].text, /连续3个不同商品挂车失败/);
   const { setAccountPaused } = await f.load('controller.js');
   setAccountPaused(f.account.name, false);
@@ -379,4 +383,89 @@ test('CSV 被占用时照常移走；下轮扫描补写，后续不重复写', a
   await tickAll(f.settings, []);
   assert.equal(f.csv(), csv);
   assert.equal(csv.trimEnd().split('\r\n').length, 2);
+});
+
+test('关窗后仍显示出错视频和子目录，扫描替换队首不串号，点继续清除', async t => {
+  const f = await fixture(t);
+  fs.mkdirSync(path.join(f.account.videoFolder, '素材甲'));
+  const filename = '123 (2).mp4', relativePath = '素材甲/' + filename;
+  f.add(relativePath);
+  await f.run('商品橱窗为空');
+  assert.equal(f.stops(), 1);
+  const { getStatus, scanAccountNow, setAccountPaused } = await f.load('controller.js');
+  const failed = () => getStatus().accounts[0].failedVideo;
+  assert.deepEqual(failed(), { filename, relativePath });
+  fs.unlinkSync(path.join(f.account.videoFolder, relativePath));
+  f.add('789.mp4');
+  await scanAccountNow(f.account.name);
+  assert.equal(f.state().items[0].filename, '789.mp4');
+  assert.deepEqual(failed(), { filename, relativePath });
+  const { recentLogs } = await f.load('logBus.js');
+  assert.ok(recentLogs().some(e => e.level === 'error' && e.message.includes(relativePath)));
+  setAccountPaused(f.account.name, false);
+  assert.equal(failed(), null);
+});
+
+test('重试耗尽显示最后实际处理的视频，非视频错误和成功不会沿用上次文件名', async t => {
+  const f = await fixture(t, { retryBackoffMs: [60000] });
+  const { getStatus, setAccountPaused } = await f.load('controller.js');
+  const failed = () => getStatus().accounts[0].failedVideo;
+  f.add('123.mp4', '456.mp4');
+  await f.run('等待元素超时');
+  assert.equal(failed().filename, '123.mp4');
+  fs.unlinkSync(path.join(f.account.videoFolder, '123.mp4'));
+  f.update({ retryAt: 0 });
+  await f.run('等待元素超时');
+  assert.equal(f.state().pauseCode, 'retry_exhausted');
+  assert.equal(failed().filename, '456.mp4');
+  setAccountPaused(f.account.name, false);
+  await f.run('等待元素超时');
+  assert.equal(failed().filename, '456.mp4');
+  f.update({ retryAt: 0 });
+  await f.run(null, { startError: new Error('启动浏览器失败') });
+  assert.equal(failed(), null);
+  setAccountPaused(f.account.name, false);
+  await f.run('等待元素超时');
+  f.update({ retryAt: 0 });
+  await f.run();
+  assert.equal(f.state().publishedToday, 1);
+  assert.equal(failed(), null);
+});
+
+test('发布未跳转显示待确认视频，兼容旧版明确的待确认索引，不猜旧队首', async t => {
+  const f = await fixture(t);
+  const { getStatus, resolveUncertain } = await f.load('controller.js');
+  const failed = () => getStatus().accounts[0].failedVideo;
+  f.add('123.mp4', '456.mp4');
+  await f.run(null, { uncertain: true });
+  assert.equal(f.state().pauseCode, 'uncertain_publish');
+  assert.equal(f.state().failedVideo.filename, '123.mp4');
+  f.update({ failedVideo: undefined });
+  assert.equal(failed().filename, '123.mp4');
+  await resolveUncertain(f.account.name, 'retry');
+  assert.equal(failed(), null);
+  await f.run('Timeout 1000ms exceeded', { attempted: true });
+  assert.equal(failed().filename, '123.mp4');
+  await resolveUncertain(f.account.name, 'published');
+  assert.equal(failed(), null);
+  f.update({ paused: true, pauseCode: 'content_error', failedVideo: undefined });
+  assert.equal(failed(), null);
+});
+
+test('同商品批量移动仅第二条文件被占用，红色提示指向实际失败文件', async t => {
+  const f = await fixture(t);
+  f.add('123.mp4', '123 (2).mp4');
+  let blocked;
+  await f.run(errors[0][0], { moveOptions: { delay: async () => {}, io: { ...io,
+    async rename(source, target) {
+      if (f.journal().length === 0) return io.rename(source, target);
+      blocked = path.basename(source);
+      throw errCode('EBUSY');
+    },
+  } } });
+  assert.ok(blocked);
+  assert.equal(f.state().paused, true);
+  assert.notEqual(blocked, f.uploads[0].filename);
+  assert.equal(f.state().failedVideo.filename, blocked);
+  assert.equal(f.has(blocked), true);
 });

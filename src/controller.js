@@ -1,6 +1,6 @@
 import { loadSettings, loadAccounts, loadAllAccounts, resolveDailyLimit, resolveTimezone, resolveTimezoneSource, resolvePostingPlan } from './config.js';
 import { tickAll, isAccountProcessing, syncAccountFolder } from './orchestrator.js';
-import { getState, setState, resume } from './stateStore.js';
+import { getState, setState, resume, videoSnapshot } from './stateStore.js';
 import { createLogger } from './logger.js';
 import { deletePublishedFile } from './folderScanner.js';
 import { movedVideoCountsToday } from './problemVideos.js';
@@ -118,6 +118,9 @@ export function getStatus() {
         retryAt: state.retryAt,
         retryCode: state.retryCode,
         lastError: state.lastError,
+        // 旧版只有待确认记录具备可靠索引，其他历史错误不能拿当前队首猜。
+        failedVideo: state.failedVideo ?? (state.pauseCode === 'uncertain_publish' && Number.isInteger(state.pendingIndex)
+          ? videoSnapshot(state.items[state.pendingIndex]) : null),
         publishedToday,
         timezone,
         timezoneSource: resolveTimezoneSource(settings, account),
@@ -180,6 +183,7 @@ export async function resolveUncertain(accountName, decision) {
   state.paused = false;
   state.pauseReason = '';
   state.pauseCode = '';
+  state.failedVideo = null;
   state.pendingIndex = null;
   state.pendingSince = null;
   state.pendingSlot = null;
@@ -216,6 +220,7 @@ export function setAccountPaused(accountName, paused) {
     resume(accountName); // 用户重试是新一轮，不携带上一次已经耗尽的失败次数。
     return;
   } else {
+    if (!state.pauseCode) state.failedVideo = null;
     state.pauseReason = state.pauseReason || '用户手动暂停';
     state.pauseCode = state.pauseCode || 'user';
   }

@@ -422,6 +422,7 @@ section.card {
 .account-card .actions button { padding: 5px 11px; font-size: 12.5px; }
 
 .account-card .reason {
+  overflow-wrap: anywhere;
   margin-top: var(--s3);
   font-size: 12.5px;
   line-height: 1.5;
@@ -431,6 +432,18 @@ section.card {
   border-radius: var(--r-sm);
   padding: var(--s2) var(--s3);
 }
+
+.failed-video {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px var(--s2);
+  margin-bottom: 4px;
+}
+.failed-video strong { min-width: 0; font-size: 13px; }
+.failed-video bdi { user-select: all; white-space: pre-wrap; }
+.failed-video button { padding: 2px 7px; font-size: 12px; }
+.failed-dir { margin-bottom: 4px; color: var(--text-2); }
 
 #accounts-empty {
   color: var(--muted);

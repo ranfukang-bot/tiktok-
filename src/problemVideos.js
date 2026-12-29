@@ -180,12 +180,13 @@ export function movedVideoCountsToday(date = new Date()) {
   return counts;
 }
 
-export async function moveProductVideos({ account, productId, reason, items, validate, log },
+export async function moveProductVideos({ account, productId, reason, items, validate, log, onMoving },
   { io = files, delay = sleep, append } = {}) {
   const label = PRODUCT_ISSUE_LABELS[reason];
   let count = 0;
   let directory;
   for (const item of items) {
+    onMoving?.(item);
     directory = validate();
     await io.mkdir(directory, { recursive: true });
     const resolved = validate();
