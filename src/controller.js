@@ -69,16 +69,28 @@ export function getStatus() {
   let settingsError = null;
   try {
     const settings = loadSettings();
+    const plan = resolvePostingPlan(settings);
     let movedCounts = new Map();
     try { movedCounts = movedVideoCountsToday(); } catch { /* 记录读取失败不影响控制台状态 */ }
     accounts = loadAccounts().map((account) => {
-      const state = getState(account.name);
+      let state;
+      try {
+        state = getState(account.name);
+      } catch (err) {
+        // 不知道已发数量和队列时不要用空状态替代，更不能影响其他账号。
+        return {
+          name: account.name, browser: account.browser, videoFolder: account.videoFolder,
+          paused: true, pauseCode: 'corrupt_state', pauseReason: err.message, lastError: err.message,
+          processing: isAccountProcessing(account.name), retryAt: null, failedVideo: null,
+          timezone: resolveTimezone(settings, account), timezoneSource: resolveTimezoneSource(settings, account),
+          total: null, remaining: null, doneIndex: null, publishedToday: null, dailyLimit: null,
+        };
+      }
       const timezone = resolveTimezone(settings, account);
       const dailyLimit = resolveDailyLimit(settings, account);
       // 这里只算展示用的数字，不落盘：真正的跨天重置由调度循环下一轮tick做，
       // GET接口不该有副作用。跨天了就当作今天还没发过来显示，不用等下一轮tick。
       const publishedToday = state.publishDayKey === currentDayKey(timezone) ? state.publishedToday || 0 : 0;
-      const plan = resolvePostingPlan(settings);
       let inPostingWindow = true;
       let nextWindowStart = null;
       let slotsUsed = 0;
@@ -134,11 +146,10 @@ export function getStatus() {
         missedSlotsToday: state.missedSlotsDayKey === currentDayKey(timezone) ? (state.missedSlotsToday || []).length : 0,
       };
     });
-    void settings;
   } catch (err) {
     settingsError = err.message;
   }
-  return { running, lastTickAt, lastTickError, settingsError, accounts, productIssuePolicy: 'move-aside-v2', slotCompletionPolicy: 'finish-started-upload', schedulerPolicy: 'single-flight-v1', profileClosePolicy: 'close-before-retry-v1', uploadSelectionPolicy: 'match-video-accept-v3', checksRecoveryPolicy: 'content-ready-fallback-v1', pageLogPolicy: 'polled-buffer-v1' };
+  return { running, lastTickAt, lastTickError, settingsError, accounts, stateStoragePolicy: 'atomic-isolation-v1', productIssuePolicy: 'move-aside-v2', slotCompletionPolicy: 'finish-started-upload', schedulerPolicy: 'single-flight-v1', profileClosePolicy: 'close-before-retry-v1', uploadSelectionPolicy: 'match-video-accept-v3', checksRecoveryPolicy: 'content-ready-fallback-v1', pageLogPolicy: 'polled-buffer-v1' };
 }
 
 export async function resolveUncertain(accountName, decision) {

@@ -1,4 +1,5 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from 'node:fs';
+import fs, { readFileSync, existsSync, mkdirSync, renameSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -11,6 +12,40 @@ export function slug(accountName) {
 
 function statePath(accountName) {
   return path.join(STATE_DIR, `${slug(accountName)}.json`);
+}
+
+export function hasStateFile(accountName) {
+  return existsSync(statePath(accountName));
+}
+
+function retryFileBusy(operation) {
+  for (let retries = 0; ; retries++) {
+    try { return operation(); }
+    catch (err) {
+      if (retries >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) throw err;
+      // Windows 上安全软件或同步工具可能短暂占用目标；同步提交期间不让其他任务插入。
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, (retries + 1) * 20);
+    }
+  }
+}
+
+// 先在同目录写完整、刷盘并关闭，再一次替换。绝不先删除或截断原文件。
+export function atomicWriteFileSync(filePath, content) {
+  const tmp = path.join(path.dirname(filePath), `.state-${randomUUID()}.tmp`);
+  const fd = retryFileBusy(() => fs.openSync(tmp, 'wx'));
+  try {
+    try {
+      fs.writeFileSync(fd, content, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    retryFileBusy(() => fs.renameSync(tmp, filePath));
+  } catch (err) {
+    try { retryFileBusy(() => fs.rmSync(tmp, { force: true })); }
+    catch (cleanupError) { err.cleanupError = cleanupError; }
+    throw err;
+  }
 }
 
 function defaultState() {
@@ -51,19 +86,32 @@ function defaultState() {
 
 export function getState(accountName) {
   const file = statePath(accountName);
-  if (!existsSync(file)) return defaultState();
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf-8'));
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('根内容必须是 JSON 对象');
+    }
+    // 旧版可以缺字段，但已有队列或计数列表结构损坏时不能拿空值覆盖。
+    for (const key of ['items', 'slotsUsedToday', 'publishedProductIdsToday', 'missedSlotsToday']) {
+      if (Object.hasOwn(raw, key) && !Array.isArray(raw[key])) throw new Error(`${key} 必须是数组`);
+    }
+    if (raw.items?.some(item => !item || typeof item !== 'object' || Array.isArray(item))) {
+      throw new Error('视频队列记录格式不正确');
+    }
     return { ...defaultState(), ...raw };
   } catch (err) {
-    throw new Error(`账号 ${accountName} 的状态文件损坏(${file})：${err.message}`);
+    if (err.code === 'ENOENT') return defaultState();
+    const error = new Error(`账号 ${accountName} 的状态文件损坏(${file})：${err.message}`, { cause: err });
+    error.code = 'CORRUPT_STATE_FILE';
+    error.stateFile = file;
+    throw error;
   }
 }
 
 export function setState(accountName, state) {
   if (!existsSync(STATE_DIR)) mkdirSync(STATE_DIR, { recursive: true });
   state.updatedAt = Date.now();
-  writeFileSync(statePath(accountName), JSON.stringify(state, null, 2));
+  atomicWriteFileSync(statePath(accountName), JSON.stringify(state, null, 2));
 }
 
 // 保存失败当时的文件名和相对路径，不依赖之后可能被扫描、移走或重排的队列。
@@ -149,6 +197,7 @@ export function renameAccountStates(renames, { isProcessing, commit }) {
     for (const item of items) if (mapping.has(item.account)) item.account = mapping.get(item.account);
   }
   const moved = [];
+  let joblistWritten = false;
   try {
     for (const move of moves) {
       if (existsSync(move.source) && move.source !== move.target) {
@@ -156,11 +205,14 @@ export function renameAccountStates(renames, { isProcessing, commit }) {
         moved.push(move);
       }
     }
-    if (originalJoblist !== null) writeFileSync(joblistPath, JSON.stringify(updatedJoblist, null, 2));
+    if (originalJoblist !== null) {
+      atomicWriteFileSync(joblistPath, JSON.stringify(updatedJoblist, null, 2));
+      joblistWritten = true;
+    }
     commit();
   } catch (err) {
     for (const move of moved.reverse()) renameSync(move.target, move.source);
-    if (originalJoblist !== null) writeFileSync(joblistPath, originalJoblist);
+    if (joblistWritten) atomicWriteFileSync(joblistPath, originalJoblist);
     throw err;
   }
 }

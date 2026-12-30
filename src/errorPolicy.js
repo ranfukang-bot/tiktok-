@@ -110,6 +110,10 @@ export function classifyError(err, context = {}) {
     };
   }
 
+  if (code === 'CORRUPT_STATE_FILE' || /的状态文件损坏\(/.test(message)) {
+    return { kind: 'config', code: 'corrupt_state', reason: brief };
+  }
+
   if (code && NEVER_RETRY_CODES.has(code)) {
     return { kind: 'never_retry', code, reason: brief };
   }

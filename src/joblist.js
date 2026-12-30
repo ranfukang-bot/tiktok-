@@ -7,9 +7,10 @@
 // 品单用【商品ID】当主键。商品ID就是 FastMoss 详情页地址末尾那串数字，
 // 也正是发布时挂车要搜的那个，还正好是视频文件名的约定。一个ID贯穿全程。
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { atomicWriteFileSync } from './stateStore.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATE_DIR = path.join(__dirname, '..', 'state');
@@ -63,7 +64,7 @@ export function saveJoblist(items) {
     cleaned.push(item);
   }
   if (!existsSync(STATE_DIR)) mkdirSync(STATE_DIR, { recursive: true });
-  writeFileSync(JOBLIST_PATH, JSON.stringify({ items: cleaned }, null, 2), 'utf-8');
+  atomicWriteFileSync(JOBLIST_PATH, JSON.stringify({ items: cleaned }, null, 2));
   return cleaned;
 }
 

@@ -39,7 +39,9 @@ function showAccountWarnings(warnings) {
   el.classList.remove('hidden');
 }
 
+let statusGlobalErrorShown = false;
 function showGlobalError(msg) {
+  statusGlobalErrorShown = false;
   const el = document.getElementById('global-error');
   if (!msg) {
     el.classList.add('hidden');
@@ -194,6 +196,7 @@ function renderAccounts() {
     card.className = 'account-card';
 
     const enabled = account.enabled !== false;
+    const corrupt = runtime?.pauseCode === 'corrupt_state';
     // state = 气泡样式(ok/paused/processing)，edge = 卡片左侧竖条颜色。
     // 分开是因为竖条要能区分"正常等着(绿)"和"正在处理(蓝)"，而气泡只有三种配色。
     let stateHtml = '';
@@ -203,6 +206,9 @@ function renderAccounts() {
       stateHtml = `<span class="state off">已停用</span>`;
     } else if (!runtime) {
       stateHtml = `<span class="state off">尚未扫描</span>`;
+    } else if (corrupt) {
+      stateHtml = '<span class="state paused">状态损坏 · 已隔离</span>';
+      edge = 'bad';
     } else if (runtime.processing) {
       stateHtml = `<span class="state processing">正在处理…</span>`;
       edge = 'busy';
@@ -243,7 +249,7 @@ function renderAccounts() {
     card.dataset.state = edge;
 
     // 还没扫描过的账号没有进度可言，那一格整个不显示，别摆一个"已发 -"在那
-    const progressHtml = runtime
+    const progressHtml = runtime && !corrupt
       ? `<span class="progress">已发 ${runtime.doneIndex + 1 < 0 ? 0 : runtime.doneIndex + 1}/${runtime.total}</span>`
       : '';
     const quotaBadge =
@@ -261,7 +267,7 @@ function renderAccounts() {
     if (enabled && runtime && runtime.paused && runtime.pauseCode === 'uncertain_publish') {
       actions.push(`<button data-action="resolve-published" data-name="${escapeAttr(account.name)}">确认已发布</button>`);
       actions.push(`<button data-action="resolve-retry" data-name="${escapeAttr(account.name)}">确认未发布，重试</button>`);
-    } else if (enabled && runtime) {
+    } else if (enabled && runtime && !corrupt) {
       if (runtime.paused) {
         actions.push(`<button data-action="resume" data-name="${escapeAttr(account.name)}">继续</button>`);
       } else {
@@ -289,7 +295,7 @@ function renderAccounts() {
       </div>
       <div class="ac-path" title="${escapeAttr(account.videoFolder)}">${escapeHtml(account.videoFolder)}</div>
       <div class="actions">${actions.join('')}</div>
-      ${runtime && runtime.paused && runtime.pauseReason ? `<div class="reason">${videoErrorHtml(runtime)}${escapeHtml(runtime.pauseReason)}</div>` : ''}
+      ${runtime && runtime.paused && runtime.pauseReason ? `<div class="reason">${videoErrorHtml(runtime)}${escapeHtml(runtime.pauseReason)}${corrupt ? '<br>先核对今天的发布记录，再备份并修复该文件，点「立即扫描」检查。不要直接清空，以免重复发布。' : ''}</div>` : ''}
       ${runtime && !runtime.paused && runtime.retryAt && runtime.retryAt > Date.now() && runtime.lastError
         ? `<div class="reason" style="color:var(--amber);background:var(--amber-bg);border-color:color-mix(in srgb, var(--amber) 20%, transparent);">${videoErrorHtml(runtime)}${runtime.retryCode === 'bitbrowser_memory_pressure' ? '比特浏览器暂缓开窗：' : `上次失败（已自动重试 ${runtime.consecutiveFailures} 次）：`}${escapeHtml(runtime.lastError)}</div>`
         : ''}
@@ -958,7 +964,12 @@ async function refreshStatus() {
     badge.className = statusData.running ? 'running' : 'stopped';
     document.getElementById('btn-start').disabled = statusData.running;
     document.getElementById('btn-stop').disabled = !statusData.running;
-    if (statusData.settingsError) showGlobalError(statusData.settingsError);
+    if (statusData.settingsError) {
+      showGlobalError(statusData.settingsError);
+      statusGlobalErrorShown = true;
+    } else if (statusGlobalErrorShown) {
+      showGlobalError(null);
+    }
     renderStats();
     renderAccounts();
   } catch (err) {

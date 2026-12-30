@@ -75,14 +75,14 @@ export function syncFilesIntoQueue(state, records) {
     a.relativePath.localeCompare(b.relativePath, undefined, { numeric: true })
   );
 
+  if (Number.isInteger(state.pendingIndex)) {
+    return { added: 0, removed: 0, total: state.items.length, resumed: false, deferred: true };
+  }
+
   if (state.items.length === 0) {
     state.items = records;
     state.doneIndex = -1;
     return { added: records.length, removed: 0, total: records.length, resumed: false };
-  }
-
-  if (Number.isInteger(state.pendingIndex)) {
-    return { added: 0, removed: 0, total: state.items.length, resumed: false, deferred: true };
   }
 
   const previousItems = state.items;

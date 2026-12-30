@@ -11,7 +11,8 @@ import {
 } from './config.js';
 import { createAdapter } from './browserAdapters/index.js';
 import { createLogger } from './logger.js';
-import { getState, setState, pause, clearFailures, videoSnapshot } from './stateStore.js';
+import { isDeepStrictEqual } from 'node:util';
+import { getState as readState, hasStateFile, setState, pause, clearFailures, videoSnapshot } from './stateStore.js';
 import { scanDirectory, syncFilesIntoQueue, deletePublishedFile } from './folderScanner.js';
 import { runOneUploadCycle } from './browser/tiktokStudio.js';
 import { classifyError, retryDelayMs, maxRetries, productIssueReason } from './errorPolicy.js';
@@ -40,6 +41,27 @@ function sleep(ms) {
 
 function randomInterval(min, max) {
   return min + Math.random() * (max - min);
+}
+
+const corruptStateNotices = new Map();
+
+function getState(name) {
+  const state = readState(name);
+  corruptStateNotices.delete(name);
+  return state;
+}
+
+async function reportCorruptState(account, settings, reason, log) {
+  // 坏文件不能用 pause() 读写。先记去重键，再等待推送，防止并发重复通知。
+  if (corruptStateNotices.get(account.name) === reason) return;
+  corruptStateNotices.set(account.name, reason);
+  const help = '已隔离该账号，其他账号不受影响。请先核对今天是否已发布，尤其是待确认的视频。修复前点「停止」并等任务结束，备份损坏文件，优先恢复有效备份。若只能移走损坏文件重建，先移出已发视频，注意当天额度和节点会重置。点「立即扫描」核对后再启动。';
+  log.error(`${reason}。${help}`);
+  await notify(settings, {
+    title: '⚠️ 自动发布账号状态文件损坏',
+    account: account.name,
+    text: `账号：${account.name}\n\n${reason}\n\n${help}`,
+  }, log);
 }
 
 const processingAccounts = new Set();
@@ -124,11 +146,15 @@ export async function syncAccountFolder(account, settings, log, { quiet = false 
   }
   // 扫目录期间用户可能点暂停、发布流程可能更新 pending，不能拿旧快照覆盖新状态。
   const state = getState(account.name);
+  const { items, doneIndex } = state;
   const result = syncFilesIntoQueue(state, records);
-  setState(account.name, state);
   if (result.deferred) {
     log.info('本条正在等待发布结果确认，暂不同步文件夹');
     return result;
+  }
+  if (result.added || result.removed || result.resumed || state.doneIndex !== doneIndex ||
+      !hasStateFile(account.name) || !isDeepStrictEqual(items, state.items)) {
+    setState(account.name, state);
   }
   if (result.added || result.removed) {
     log.info(`文件夹同步：新增 ${result.added} 个，移除 ${result.removed} 个，队列共 ${result.total} 个`);
@@ -463,7 +489,7 @@ async function tickAccount(settings, account, adapters, { folderSynced = false, 
       log.info(err.message);
       return;
     }
-    await handleAccountError(account, settings, err, log, attempt.item);
+    await handleAccountErrorSafely(account, settings, err, log, attempt.item);
   } finally {
     stopForegroundRecord();
     cycleWatchdog.stop();
@@ -472,9 +498,28 @@ async function tickAccount(settings, account, adapters, { folderSynced = false, 
   }
 }
 
+// 出错收尾本身也可能读写失败（如发布期间文件损坏或磁盘已满）。
+// 这时不递归写入暂停状态，也不让本账号的异常中止整轮扫描。
+async function handleAccountErrorSafely(account, settings, err, log, item) {
+  try {
+    await handleAccountError(account, settings, err, log, item);
+  } catch (secondary) {
+    const verdict = classifyError(secondary);
+    if (verdict.code === 'corrupt_state') {
+      await reportCorruptState(account, settings, verdict.reason, log);
+    } else {
+      log.error(`账号异常处理失败：${verdict.reason}`);
+    }
+  }
+}
+
 // 出错之后的决策：自己重试，还是停下来叫人
 async function handleAccountError(account, settings, err, log, item = null) {
   const verdict = classifyError(err, { publishAttempted: err.publishAttempted });
+  if (verdict.code === 'corrupt_state') {
+    await reportCorruptState(account, settings, verdict.reason, log);
+    return;
+  }
   log.error(item ? `视频：${item.relativePath || item.filename}，出错：${verdict.reason}` : `出错: ${verdict.reason}`);
 
   const backoff = settings.retryBackoffMs;
@@ -563,20 +608,25 @@ async function runInbox(settings, accounts) {
 function recordMissedSlots(account, settings, state, log) {
   const timezone = resolveTimezone(settings, account);
   const dayKey = currentDayKey(timezone);
+  let changed = false;
   if (state.missedSlotsDayKey !== dayKey) {
+    changed = true;
     state.missedSlotsDayKey = dayKey;
     state.missedSlotsToday = [];
     state.slotObservations = {};
   }
   const plan = resolvePostingPlan(settings);
-  if (plan.mode !== 'slots') return;
+  if (plan.mode !== 'slots') return changed;
   const eligible = !state.paused && hasQuotaRemaining(state, resolveDailyLimit(settings, account)) &&
     nextPublishableIndex(state, timezone) >= 0;
   for (const slot of slotTargetsForDay({ dayKey, timezone, slots: plan.slots, accountName: account.name })) {
     const previous = state.slotObservations[slot.key];
     if (previous?.checked) continue;
     if (Date.now() < slot.endMs) {
-      state.slotObservations[slot.key] = { eligible };
+      if (previous?.eligible !== eligible) {
+        state.slotObservations[slot.key] = { eligible };
+        changed = true;
+      }
       continue;
     }
     // 仍在处理的账号由下一圈检查；待人工确认的原节点也不能提前认定错过。
@@ -584,11 +634,13 @@ function recordMissedSlots(account, settings, state, log) {
     if (active?.dayKey === dayKey && active.key === slot.key) continue;
     if (state.pendingSlot?.dayKey === dayKey && state.pendingSlot.key === slot.key) continue;
     state.slotObservations[slot.key] = { checked: true };
+    changed = true;
     if (!state.slotsUsedToday.includes(slot.key) && (previous?.eligible ?? eligible)) {
       state.missedSlotsToday.push(slot.key);
       log.warn(`错过节点 ${slot.start}-${slot.end}：当时未暂停且有可发视频，今天不补发`);
     }
   }
+  return changed;
 }
 
 // 扫描只负责发现任务、填充空闲并发位；浏览器工作独立收尾，不阻塞下一圈。
@@ -613,20 +665,27 @@ async function scanAndDispatch(settings, accounts, { shouldContinue = () => true
   const candidates = [];
   for (const account of accounts) {
     if (!shouldContinue()) return;
+    const log = createLogger(account.name);
     if (processingAccounts.has(account.name)) {
-      const state = getState(account.name);
-      recordMissedSlots(account, settings, state, createLogger(account.name));
-      setState(account.name, state);
+      // 不能释放正在发布的任务持有的锁，也不能在这里替它计失败或改暂停状态。
+      try {
+        const state = getState(account.name);
+        if (recordMissedSlots(account, settings, state, log)) setState(account.name, state);
+      } catch (err) {
+        if (classifyError(err).code === 'corrupt_state') {
+          await handleAccountErrorSafely(account, settings, err, log);
+        } else {
+          log.error(`检查正在处理账号的时间节点失败：${err.message}`);
+        }
+      }
       continue;
     }
-    const log = createLogger(account.name);
     // 扫描期间也持有单账号锁，避免手动扫描/其它入口覆盖状态。
     processingAccounts.add(account.name);
     try {
       let state = getState(account.name);
       const timezone = resolveTimezone(settings, account);
-      rolloverIfNewDay(state, timezone);
-      setState(account.name, state);
+      if (rolloverIfNewDay(state, timezone)) setState(account.name, state);
       // 与旧版 tickAccount 一致：已暂停、或正在等失败退避的账号不碰文件夹。
       // 否则人工暂停的账号文件夹不存在时，每一圈都会报错并重复"暂停"。
       const waiting = state.paused || (Number.isFinite(state.retryAt) && Date.now() < state.retryAt);
@@ -634,8 +693,7 @@ async function scanAndDispatch(settings, accounts, { shouldContinue = () => true
         await syncAccountFolder(account, settings, log, { quiet: true });
       }
       state = getState(account.name);
-      recordMissedSlots(account, settings, state, log);
-      setState(account.name, state);
+      if (recordMissedSlots(account, settings, state, log)) setState(account.name, state);
       if (state.paused || state.pendingIndex != null || Date.now() < state.retryAt ||
           !hasQuotaRemaining(state, resolveDailyLimit(settings, account)) ||
           nextPublishableIndex(state, timezone) < 0) continue;
@@ -648,7 +706,7 @@ async function scanAndDispatch(settings, accounts, { shouldContinue = () => true
         candidates.push({ account, endMs: Infinity });
       }
     } catch (err) {
-      await handleAccountError(account, settings, err, log);
+      await handleAccountErrorSafely(account, settings, err, log);
     } finally {
       processingAccounts.delete(account.name);
     }

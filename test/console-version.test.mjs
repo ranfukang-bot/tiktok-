@@ -93,3 +93,30 @@ test('真实网页：暂停、重试和待确认显示各自文件，文件名�
   await page.evaluate(() => refreshStatus());
   assert.equal(await first.locator('.failed-video').count(), 0);
 });
+
+test('状态损坏只标红该卡，轮询自动清除已恢复的全局错误并保留按钮报错', async t => {
+  const status = { settingsError: '设置读取失败', accounts: [
+    { name: '甲', paused: true, pauseCode: 'corrupt_state', pauseReason: '状态文件损坏(a.json)' },
+    { name: '乙', paused: false, doneIndex: -1, total: 2, remaining: 2, nextTime: 0 },
+  ] };
+  const { page } = await consolePage(t, {
+    '/api/status': status,
+    '/api/accounts': status.accounts.map(({ name }) => ({ name, browser: 'bitbrowser', videoFolder: 'videos' })),
+  });
+  const banner = page.locator('#global-error');
+  await banner.waitFor({ state: 'visible', timeout: 5000 });
+  const cards = page.locator('.account-card');
+  assert.equal(await cards.count(), 2);
+  assert.ok((await cards.first().innerText()).includes('已隔离'));
+  assert.equal(await cards.first().getByText('继续').count(), 0);
+  assert.ok(await cards.first().getByRole('button', { name: '立即扫描' }).isVisible());
+  assert.ok(await cards.last().getByText('暂停').isVisible());
+  status.settingsError = null;
+  await page.evaluate(() => refreshStatus());
+  assert.equal(await banner.isVisible(), false);
+  status.settingsError = '配置损坏';
+  await page.evaluate(() => refreshStatus());
+  status.settingsError = null;
+  await page.evaluate(async () => { showGlobalError('按钮操作失败'); await refreshStatus(); });
+  assert.equal(await banner.innerText(), '按钮操作失败');
+});
