@@ -399,7 +399,7 @@ test('混合分片 MP4（普通首段15s + moof分片续段15s）解析为 30000
   assert.ok(Math.abs(ms - 30000) <= 1, `期望约 30000ms，实际 ${ms}ms`);
   assert.equal(classifyVideoDuration(ms, 15.5), 'long');
 
-  // 预置旧 version:2 错误缓存（15000ms），不得命中，扫描写路径应重建为 version:3 / 30000ms。
+  // 预置旧 version:2 错误缓存（15000ms），不得命中，扫描写路径应重建为 version:4 / 30000ms。
   const cacheDir = path.join(root, 'state', 'cache');
   const cacheFile = path.join(cacheDir, 'video-durations.json');
   fs.mkdirSync(cacheDir, { recursive: true });
@@ -419,7 +419,7 @@ test('混合分片 MP4（普通首段15s + moof分片续段15s）解析为 30000
   const info = mod.getDurationInfo(account, rec);
   assert.equal(info.status, 'ok');
   assert.ok(Math.abs(info.durationMs - 30000) <= 1, `重建后期望约 30000ms，实际 ${info.durationMs}ms`);
-  assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version, 3);
+  assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version, 4);
 });
 
 test('GET /api/status 遇到旧版本缓存严格只读，不重写缓存也不修改账号状态', async (t) => {
@@ -476,7 +476,87 @@ test('GET /api/status 遇到旧版本缓存严格只读，不重写缓存也不�
   assert.equal(sha(stateFile), beforeState, 'GET /api/status 不得修改账号状态');
   assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version, 1);
 
-  // 扫描写路径才负责落盘升级到 version:3
+  // 扫描写路径才负责落盘升级到 version:4
   await mod.refreshVideoDurations(account, [rec], {}, { wait: true, stabilityWindowMs: 0, stabilityDelayMs: 0 });
-  assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version, 3);
+  assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version, 4);
+});
+
+test('同名同大小同纳秒修改时间换片（仅文件 ID 不同）：缓存重探 10s->30s 且队列重置；旧版无强身份队列仍保留已完成前缀', async (t) => {
+  const { root, mod } = await isolatedDuration(t);
+  const { scanDirectory } = await import(pathToFileURL(path.join(root, 'src', 'folderScanner.js')).href);
+  const videos = path.join(root, 'videos');
+  const other = path.join(root, 'other');
+  fs.mkdirSync(videos);
+  fs.mkdirSync(other);
+
+  // 生成两条内容有效、大小完全相等（追加合法 MP4 free 盒）、修改时间精确到纳秒相同的 10s 与 30s 视频。
+  const shortPad = path.join(root, 'short-eq.mp4');
+  const longPad = path.join(root, 'long-eq.mp4');
+  fs.copyFileSync(path.join(fixturesDir, 'short-10s.mp4'), shortPad);
+  fs.copyFileSync(path.join(fixturesDir, 'long-30s-moov-end.mp4'), longPad);
+  const sSize = fs.statSync(shortPad).size;
+  const lSize = fs.statSync(longPad).size;
+  const targetSize = Math.max(sSize, lSize) + 16;
+  for (const [p, sz] of [[shortPad, sSize], [longPad, lSize]]) {
+    const free = Buffer.alloc(targetSize - sz);
+    free.writeUInt32BE(free.length, 0);
+    free.write('free', 4);
+    fs.appendFileSync(p, free);
+  }
+  assert.equal(fs.statSync(shortPad).size, fs.statSync(longPad).size);
+
+  const target = path.join(videos, '88.mp4');
+  fs.copyFileSync(shortPad, target);
+  fs.utimesSync(target, 1700000000, 1700000000);
+  const id1 = fs.statSync(target, { bigint: true });
+
+  const account = { name: '同元换片', videoFolder: videos };
+  const recs1 = await scanDirectory(videos, ['.mp4']);
+  assert.equal(recs1.length, 1);
+  assert.equal(typeof recs1[0].ino, 'string');
+  assert.equal(typeof recs1[0].mtimeNs, 'string');
+  assert.ok(recs1[0].canonicalFolder);
+
+  const state = { items: [], doneIndex: -1, pendingIndex: null };
+  syncFilesIntoQueue(state, recs1);
+  state.doneIndex = 0; // 假设旧 10s 短片已发布完成
+  await mod.refreshVideoDurations(account, state.items, {}, { wait: true, stabilityWindowMs: 0, stabilityDelayMs: 0 });
+  assert.equal(mod.getDurationInfo(account, state.items[0]).durationMs, 10000);
+
+  // 旧版队列记录缺少 canonicalFolder/mtimeNs/ino/dev 时，升级扫描必须保留已完成前缀且补齐强身份，避免重发旧片
+  const legacyState = {
+    items: [{ filename: '88.mp4', relativePath: '88.mp4', productId: '88', size: recs1[0].size, mtimeMs: recs1[0].mtimeMs }],
+    doneIndex: 0,
+    pendingIndex: null,
+  };
+  syncFilesIntoQueue(legacyState, recs1);
+  assert.equal(legacyState.doneIndex, 0, '旧版已完成记录升级后不得被当成新片重发');
+  assert.equal(legacyState.items[0].ino, recs1[0].ino, '升级后应平滑补齐强文件身份');
+
+  // 原目录同名同大小同纳秒修改时间替换为 30s 长视频（不同 ino）
+  fs.renameSync(target, path.join(root, 'orig.mp4'));
+  fs.copyFileSync(longPad, target);
+  fs.utimesSync(target, 1700000000, 1700000000);
+  const id2 = fs.statSync(target, { bigint: true });
+  assert.equal(id1.size, id2.size);
+  assert.equal(id1.mtimeNs, id2.mtimeNs);
+  assert.notEqual(id1.ino, id2.ino);
+
+  const recs2 = await scanDirectory(videos, ['.mp4']);
+  syncFilesIntoQueue(state, recs2);
+  assert.equal(state.doneIndex, -1, '换片后旧已完成记录必须被移除，新长片成为待发');
+  assert.equal(state.items.length, 1);
+  assert.equal(mod.getDurationInfo(account, state.items[0]).status, 'pending', '换片后不得命中旧 10s 缓存');
+  await mod.refreshVideoDurations(account, state.items, {}, { wait: true, stabilityWindowMs: 0, stabilityDelayMs: 0 });
+  assert.equal(mod.getDurationInfo(account, state.items[0]).durationMs, 30000);
+
+  // 变更根目录但放入同名同大小同纳秒修改时间文件也必须识别为新视频
+  const movedTarget = path.join(other, '88.mp4');
+  fs.copyFileSync(shortPad, movedTarget);
+  fs.utimesSync(movedTarget, 1700000000, 1700000000);
+  state.doneIndex = 0;
+  const recs3 = await scanDirectory(other, ['.mp4']);
+  syncFilesIntoQueue(state, recs3);
+  assert.equal(state.doneIndex, -1, '切换根目录后同名同元数据文件不得复用旧已完成状态');
+  assert.equal(mod.getDurationInfo({ name: account.name, videoFolder: other }, state.items[0]).status, 'pending');
 });

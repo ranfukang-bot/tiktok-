@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { statBigIntToMeta } from './folderScanner.js';
 
 export const DEFAULT_SHORT_VIDEO_MAX_SECONDS = 15.5;
 export const DEFAULT_PROBE_CONCURRENCY = 2;
@@ -14,7 +15,7 @@ export const DEFAULT_ZERO_BYTE_GRACE_MS = 3_000;
 export const DEFAULT_RETRY_BACKOFF_MS = [30_000, 120_000, 600_000, 1_800_000, 3_600_000];
 export const DEFAULT_MAX_PROBE_RETRIES = 5;
 const CACHE_PERSIST_DEBOUNCE_MS = 300;
-const CACHE_VERSION = 3;
+const CACHE_VERSION = 4;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // 独立放在 state/cache 下，与 state/<账号名>.json 账号状态文件物理隔离，绝不与历史同名账号冲突。
@@ -1175,8 +1176,42 @@ function resolveItemFullPath(videoFolder, item) {
   return path.join(videoFolder, String(item.relativePath || item.filename).split('/').join(path.sep));
 }
 
+function normIdStr(value) {
+  if (typeof value === 'bigint') return value > 0n ? value.toString() : '';
+  if (typeof value === 'string') return value.trim();
+  return '';
+}
+
 function itemIdentity(item) {
-  return `${item.size || 0}|${item.mtimeMs || 0}`;
+  return `${item?.size || 0}|${item?.mtimeMs || 0}|${normIdStr(item?.mtimeNs)}|${normIdStr(item?.ino)}|${normIdStr(item?.dev)}`;
+}
+
+// 缓存条目与队列项/磁盘元数据的统一比对：
+// 当待查项带有强身份字段（mtimeNs/ino/dev）时，要求缓存条目也必须具备且完全一致，防止同名同大小同修改时间换片误命中。
+function entryMatchesItem(entry, item) {
+  if (!entry || !item) return false;
+  if ((entry.size || 0) !== (item.size || 0)) return false;
+  if ((entry.mtimeMs || 0) !== (item.mtimeMs || 0)) return false;
+  for (const field of ['mtimeNs', 'ino', 'dev']) {
+    const iv = normIdStr(item[field]);
+    const ev = normIdStr(entry[field]);
+    if (iv && ev && iv !== ev) return false;
+    if (iv && !ev) return false;
+  }
+  return true;
+}
+
+function sameDiskMeta(a, b) {
+  if (!a || !b) return false;
+  return a.size === b.size &&
+    a.mtimeMs === b.mtimeMs &&
+    normIdStr(a.mtimeNs) === normIdStr(b.mtimeNs) &&
+    normIdStr(a.ino) === normIdStr(b.ino) &&
+    normIdStr(a.dev) === normIdStr(b.dev);
+}
+
+async function statFileMetaAsync(fullPath) {
+  return statBigIntToMeta(await fsp.stat(fullPath, { bigint: true }));
 }
 
 function sleepUnref(ms) {
@@ -1246,10 +1281,19 @@ function markStabilizing(task) {
   stabilizingMetaMap.set(task.cacheKey, {
     accountName: task.accountName,
     videoFolder: task.videoFolder,
+    size: task.size,
+    mtimeMs: task.mtimeMs,
+    mtimeNs: task.mtimeNs ?? null,
+    ino: task.ino ?? null,
+    dev: task.dev ?? null,
     identity: task.identity,
     version: task.version,
     accountGen: task.accountGen,
   });
+}
+
+function isValidOptionalId(value) {
+  return value === undefined || value === null || typeof value === 'string';
 }
 
 function isValidCacheEntry(entry) {
@@ -1259,6 +1303,7 @@ function isValidCacheEntry(entry) {
   }
   if (!Number.isFinite(entry.size) || entry.size < 0) return false;
   if (!Number.isFinite(entry.mtimeMs)) return false;
+  if (!isValidOptionalId(entry.mtimeNs) || !isValidOptionalId(entry.ino) || !isValidOptionalId(entry.dev)) return false;
   if (entry.status !== 'ok' && entry.status !== 'failed') return false;
   if (entry.status === 'ok' && (typeof entry.durationMs !== 'number' || !Number.isFinite(entry.durationMs) || entry.durationMs <= 0)) {
     return false;
@@ -1384,9 +1429,13 @@ export async function flushDurationCache() {
 export function getDurationInfo(account, item) {
   const data = loadCacheSync();
   if (account?.name && account?.videoFolder && item?.relativePath) {
+    if (typeof item.canonicalFolder === 'string' && item.canonicalFolder.trim() &&
+        normalizeFolderKey(account.videoFolder) !== normalizeFolderKey(item.canonicalFolder)) {
+      return { status: 'pending', durationMs: null, failCount: 0, lastError: '' };
+    }
     const key = makeCacheKey(account.name, account.videoFolder, item.relativePath);
     const entry = data.entries[key];
-    if (entry && entry.size === (item.size || 0) && entry.mtimeMs === (item.mtimeMs || 0)) {
+    if (entry && entryMatchesItem(entry, item)) {
       if (entry.status === 'ok' && Number.isFinite(entry.durationMs) && entry.durationMs > 0) {
         return { status: 'ok', durationMs: entry.durationMs, failCount: 0, lastError: '' };
       }
@@ -1402,7 +1451,10 @@ export function getDurationInfo(account, item) {
       }
     }
     if (stabilizingKeys.has(key)) {
-      return { status: 'pending', durationMs: null, failCount: 0, lastError: '', stabilizing: true };
+      const meta = stabilizingMetaMap.get(key);
+      if (!meta || entryMatchesItem(meta, item)) {
+        return { status: 'pending', durationMs: null, failCount: 0, lastError: '', stabilizing: true };
+      }
     }
   }
   // 兼容直接传入带 durationMs 的队列对象（例如纯单元测试或历史快照）
@@ -1410,6 +1462,27 @@ export function getDurationInfo(account, item) {
     return { status: 'ok', durationMs: Math.round(item.durationMs), failCount: 0, lastError: '' };
   }
   return { status: 'pending', durationMs: null, failCount: 0, lastError: '' };
+}
+
+// 纯只读返回已成功探测缓存记录的文件身份，供上传前二次核对（不触发读盘或写盘）。
+export function getDurationCacheIdentity(account, item) {
+  const data = loadCacheSync();
+  if (!account?.name || !account?.videoFolder || !item?.relativePath) return null;
+  if (typeof item.canonicalFolder === 'string' && item.canonicalFolder.trim() &&
+      normalizeFolderKey(account.videoFolder) !== normalizeFolderKey(item.canonicalFolder)) {
+    return null;
+  }
+  const key = makeCacheKey(account.name, account.videoFolder, item.relativePath);
+  const entry = data.entries[key];
+  if (!entry || entry.status !== 'ok' || !entryMatchesItem(entry, item)) return null;
+  return {
+    canonicalFolder: normalizeFolderKey(entry.videoFolder),
+    size: entry.size,
+    mtimeMs: entry.mtimeMs,
+    mtimeNs: entry.mtimeNs ?? null,
+    ino: entry.ino ?? null,
+    dev: entry.dev ?? null,
+  };
 }
 
 export function getLastCacheLoadWarning() {
@@ -1422,18 +1495,17 @@ export function pruneAccountDurationCache(accountName, videoFolder, activeItems 
   const data = loadCacheSync();
   markCacheVersionUpgradedIfNeeded();
   const folderKey = normalizeFolderKey(videoFolder);
-  const activeByKey = new Map();
+  const activeItemByKey = new Map();
   for (const item of activeItems || []) {
     if (!item?.relativePath) continue;
-    activeByKey.set(makeCacheKey(accountName, videoFolder, item.relativePath), itemIdentity(item));
+    activeItemByKey.set(makeCacheKey(accountName, videoFolder, item.relativePath), item);
   }
   let pruned = 0;
   for (const [key, entry] of Object.entries(data.entries)) {
     if (entry.accountName !== accountName) continue;
     const sameFolder = normalizeFolderKey(entry.videoFolder) === folderKey;
-    const expectedId = activeByKey.get(key);
-    const entryId = itemIdentity(entry);
-    if (!sameFolder || !expectedId || expectedId !== entryId) {
+    const activeItem = activeItemByKey.get(key);
+    if (!sameFolder || !activeItem || !entryMatchesItem(entry, activeItem)) {
       delete data.entries[key];
       clearStabilizing(key);
       nextVersion(key);
@@ -1444,8 +1516,8 @@ export function pruneAccountDurationCache(accountName, videoFolder, activeItems 
   for (const [key, meta] of inFlightMap) {
     if (meta.accountName !== accountName) continue;
     const sameFolder = normalizeFolderKey(meta.videoFolder) === folderKey;
-    const expectedId = activeByKey.get(key);
-    if (!sameFolder || !expectedId || expectedId !== meta.identity) {
+    const activeItem = activeItemByKey.get(key);
+    if (!sameFolder || !activeItem || !entryMatchesItem(meta, activeItem)) {
       nextVersion(key);
       clearStabilizing(key);
     }
@@ -1453,8 +1525,8 @@ export function pruneAccountDurationCache(accountName, videoFolder, activeItems 
   for (const [key, meta] of stabilizingMetaMap) {
     if (meta.accountName !== accountName) continue;
     const sameFolder = normalizeFolderKey(meta.videoFolder) === folderKey;
-    const expectedId = activeByKey.get(key);
-    if (!sameFolder || !expectedId || expectedId !== meta.identity) {
+    const activeItem = activeItemByKey.get(key);
+    if (!sameFolder || !activeItem || !entryMatchesItem(meta, activeItem)) {
       nextVersion(key);
       clearStabilizing(key);
     }
@@ -1464,8 +1536,8 @@ export function pruneAccountDurationCache(accountName, videoFolder, activeItems 
   if (accountQueue && accountQueue.length) {
     const kept = [];
     for (const task of accountQueue) {
-      const expectedId = activeByKey.get(task.cacheKey);
-      if (normalizeFolderKey(task.videoFolder) === folderKey && expectedId && expectedId === task.identity) {
+      const activeItem = activeItemByKey.get(task.cacheKey);
+      if (normalizeFolderKey(task.videoFolder) === folderKey && activeItem && entryMatchesItem(task, activeItem)) {
         kept.push(task);
       } else {
         nextVersion(task.cacheKey);
@@ -1688,7 +1760,7 @@ function notifyIdleIfDone() {
 
 async function runSingleTask(task) {
   const data = loadCacheSync();
-  const { cacheKey, accountName, videoFolder, relativePath, filename, size, mtimeMs, identity, version, options } = task;
+  const { cacheKey, accountName, videoFolder, relativePath, filename, size, mtimeMs, options } = task;
   const fullPath = resolveItemFullPath(videoFolder, { relativePath, filename });
   const stabilityWindowMs = Number.isFinite(options.stabilityWindowMs) ? options.stabilityWindowMs : DEFAULT_STABILITY_WINDOW_MS;
   const stabilityDelayMs = Number.isFinite(options.stabilityDelayMs) ? options.stabilityDelayMs : DEFAULT_STABILITY_DELAY_MS;
@@ -1702,21 +1774,20 @@ async function runSingleTask(task) {
 
   let stat1;
   try {
-    stat1 = await fsp.stat(fullPath);
+    stat1 = await statFileMetaAsync(fullPath);
   } catch (err) {
     if (err.code === 'ENOENT') {
       clearStabilizing(cacheKey);
       return;
     }
-    if (!isStale()) recordFailure(data, task, err.message, retryBackoffMs, maxRetries);
+    if (!isStale()) recordFailure(data, task, err.message, retryBackoffMs, maxRetries, null);
     return;
   }
 
   if (isStale()) return;
 
-  const stat1Mtime = Math.round(stat1.mtimeMs);
-  if (stat1.size !== size || stat1Mtime !== mtimeMs) {
-    // 文件在扫描后仍被写入或已替换，标记为待识别，等待下次稳定扫描。
+  if (!entryMatchesItem(stat1, task)) {
+    // 文件在扫描后仍被写入或已替换（含同大小同纳秒修改时间的不同文件ID），标记为待识别，等待下次稳定扫描。
     markStabilizing(task);
     return;
   }
@@ -1728,15 +1799,14 @@ async function runSingleTask(task) {
     if (isStale()) return;
     let stat2;
     try {
-      stat2 = await fsp.stat(fullPath);
+      stat2 = await statFileMetaAsync(fullPath);
     } catch {
       clearStabilizing(cacheKey);
       return;
     }
     if (isStale()) return;
-    const stat2Mtime = Math.round(stat2.mtimeMs);
-    if (stat2.size !== stat1.size || stat2Mtime !== stat1Mtime) {
-      // 文件大小或修改时间仍在变化：还在复制中，不能误判为 0 秒短视频或识别失败。
+    if (!sameDiskMeta(stat1, stat2)) {
+      // 文件大小、修改时间或文件 ID 发生变化：仍在复制或已被替换，不能误判为 0 秒短视频或识别失败。
       markStabilizing(task);
       return;
     }
@@ -1755,10 +1825,10 @@ async function runSingleTask(task) {
     durationMs = await getVideoDurationMs(fullPath, { timeoutMs, probeFn });
   } catch (err) {
     if (isStale()) return;
-    // 失败前复核文件身份，避免把正在替换中的文件误记为失败。
+    // 失败前复核完整文件身份，避免把正在替换中的文件误记为失败。
     try {
-      const checkStat = await fsp.stat(fullPath);
-      if (checkStat.size !== size || Math.round(checkStat.mtimeMs) !== mtimeMs) {
+      const checkStat = await statFileMetaAsync(fullPath);
+      if (!sameDiskMeta(stat1, checkStat)) {
         markStabilizing(task);
         return;
       }
@@ -1767,17 +1837,17 @@ async function runSingleTask(task) {
       return;
     }
     if (isStale()) return;
-    recordFailure(data, task, err.message, retryBackoffMs, maxRetries);
+    recordFailure(data, task, err.message, retryBackoffMs, maxRetries, stat1);
     options.log?.warn?.(`视频时长识别失败（不影响账号其他视频）: ${relativePath} - ${err.message}`);
     return;
   }
 
   if (isStale()) return;
 
-  // 完成后二次核对文件身份，若已被删除或替换则丢弃过期结果。
+  // 完成后二次核对完整文件身份，若已被删除或替换则丢弃过期结果。
   try {
-    const stat3 = await fsp.stat(fullPath);
-    if (stat3.size !== size || Math.round(stat3.mtimeMs) !== mtimeMs) {
+    const stat3 = await statFileMetaAsync(fullPath);
+    if (!sameDiskMeta(stat1, stat3)) {
       markStabilizing(task);
       return;
     }
@@ -1791,8 +1861,11 @@ async function runSingleTask(task) {
     accountName,
     videoFolder,
     relativePath,
-    size,
-    mtimeMs,
+    size: stat1.size,
+    mtimeMs: stat1.mtimeMs,
+    mtimeNs: stat1.mtimeNs,
+    ino: stat1.ino,
+    dev: stat1.dev,
     status: 'ok',
     durationMs,
     failCount: 0,
@@ -1806,10 +1879,11 @@ async function runSingleTask(task) {
   schedulePersist();
 }
 
-function recordFailure(data, task, message, retryBackoffMs, maxRetries) {
+function recordFailure(data, task, message, retryBackoffMs, maxRetries, diskMeta = null) {
   if (isStaleTask(task)) return;
+  const meta = diskMeta || task;
   const prev = data.entries[task.cacheKey];
-  const sameFile = prev && prev.size === task.size && prev.mtimeMs === task.mtimeMs;
+  const sameFile = prev && entryMatchesItem(prev, meta);
   const failCount = (sameFile ? prev.failCount || 0 : 0) + 1;
   const now = Date.now();
   const delay = resolveBackoffDelay(failCount, retryBackoffMs);
@@ -1817,8 +1891,11 @@ function recordFailure(data, task, message, retryBackoffMs, maxRetries) {
     accountName: task.accountName,
     videoFolder: task.videoFolder,
     relativePath: task.relativePath,
-    size: task.size,
-    mtimeMs: task.mtimeMs,
+    size: meta.size,
+    mtimeMs: meta.mtimeMs,
+    mtimeNs: meta.mtimeNs ?? null,
+    ino: meta.ino ?? null,
+    dev: meta.dev ?? null,
     status: 'failed',
     durationMs: null,
     failCount,
@@ -1842,6 +1919,11 @@ function pumpQueue(maxConcurrency) {
     inFlightMap.set(task.cacheKey, {
       accountName: task.accountName,
       videoFolder: task.videoFolder,
+      size: task.size,
+      mtimeMs: task.mtimeMs,
+      mtimeNs: task.mtimeNs ?? null,
+      ino: task.ino ?? null,
+      dev: task.dev ?? null,
       identity: task.identity,
       version: task.version,
       accountGen: task.accountGen,
@@ -1892,7 +1974,7 @@ export function refreshVideoDurations(account, items = [], settings = {}, option
     const cacheKey = makeCacheKey(accountName, videoFolder, item.relativePath);
     const id = itemIdentity(item);
     const existing = data.entries[cacheKey];
-    if (existing && itemIdentity(existing) === id) {
+    if (existing && entryMatchesItem(existing, item)) {
       if (existing.status === 'ok' && Number.isFinite(existing.durationMs) && existing.durationMs > 0) {
         continue;
       }
@@ -1909,6 +1991,9 @@ export function refreshVideoDurations(account, items = [], settings = {}, option
       filename: item.filename || path.basename(item.relativePath),
       size: item.size || 0,
       mtimeMs: item.mtimeMs || 0,
+      mtimeNs: item.mtimeNs ?? null,
+      ino: item.ino ?? null,
+      dev: item.dev ?? null,
       identity: id,
       version: 0,
       options,

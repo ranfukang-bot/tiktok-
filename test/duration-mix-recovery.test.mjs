@@ -756,3 +756,223 @@ test('deleteAfterPublish=true 时回收站严格核对原文件身份：未换�
     assert.equal(c.state().publishedToday, 1);
   }
 });
+
+test('同名同大小同纳秒修改时间换片（不同文件 ID）：pre-upload/during-open 零上传零回收；same-root/new-root 当日入长片库存且次日可按长片发出', async (t) => {
+  const sandbox = fs.mkdtempSync(path.join(repo, '.scheduler-test-'));
+  const sandboxUrl = pathToFileURL(sandbox + path.sep).href;
+  const recycled = [];
+  const sha = (p) => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+  const shortPad = path.join(sandbox, 'short-eq.mp4');
+  const longPad = path.join(sandbox, 'long-eq.mp4');
+  fs.copyFileSync(path.join(fixturesDir, 'short-10s.mp4'), shortPad);
+  fs.copyFileSync(path.join(fixturesDir, 'long-30s-moov-end.mp4'), longPad);
+  const sSize = fs.statSync(shortPad).size;
+  const lSize = fs.statSync(longPad).size;
+  const targetSize = Math.max(sSize, lSize) + 16;
+  for (const [p, sz] of [[shortPad, sSize], [longPad, lSize]]) {
+    const free = Buffer.alloc(targetSize - sz);
+    free.writeUInt32BE(free.length, 0);
+    free.write('free', 4);
+    fs.appendFileSync(p, free);
+  }
+  const writeVideo = (target, src) => {
+    fs.copyFileSync(src, target);
+    fs.utimesSync(target, 1700000000, 1700000000);
+  };
+  globalThis.__round3TestRecycle = async (file) => {
+    const resolved = fs.realpathSync(file);
+    assert.ok(resolved.startsWith(sandbox + path.sep));
+    recycled.push({ file: resolved, bytes: fs.statSync(resolved).size, hash: sha(resolved) });
+    fs.renameSync(resolved, path.join(sandbox, `mock-bin-${recycled.length}.mp4`));
+  };
+  const hooks = registerHooks({
+    load(url, context, next) {
+      if (url.startsWith(sandboxUrl) && url.endsWith('/src/trash.js')) {
+        return { shortCircuit: true, format: 'module', source: 'export const moveToTrash = globalThis.__round3TestRecycle;' };
+      }
+      return next(url, context);
+    },
+  });
+  const origNow = Date.now;
+  let now = MANILA_NOON;
+  Date.now = () => now;
+  const mods = [];
+  t.after(async () => {
+    Date.now = origNow;
+    for (const m of mods) await m.flushDurationCache();
+    hooks.deregister();
+    delete globalThis.__round3TestRecycle;
+    if (path.dirname(sandbox) === repo && path.basename(sandbox).startsWith('.scheduler-test-')) {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  async function setupCase(name) {
+    const root = path.join(sandbox, name);
+    const videos = path.join(root, 'videos');
+    const cfgDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    for (const d of [videos, cfgDir, stateDir]) fs.mkdirSync(d, { recursive: true });
+    fs.cpSync(path.join(repo, 'src'), path.join(root, 'src'), { recursive: true });
+    const account = { name, browser: 'fake', videoFolder: videos, problemFolder: path.join(root, 'bad') };
+    const settings = {
+      timezone: 'Asia/Manila', minIntervalMs: 1, maxIntervalMs: 2, dailyPublishLimit: 4,
+      shortVideoMaxSeconds: 15.5, durationMix: { enabled: true, short: 1, long: 0, allowFallback: false },
+      videoExtensions: ['.mp4'], postingSlots: { enabled: false }, postingWindow: { enabled: false },
+      notifications: { enabled: false }, deleteAfterPublish: true,
+    };
+    const setAccounts = (list) => fs.writeFileSync(path.join(cfgDir, 'accounts.json'), JSON.stringify(list));
+    setAccounts([account]);
+    fs.writeFileSync(path.join(cfgDir, 'settings.json'), JSON.stringify(settings));
+    const load = (rel) => import(pathToFileURL(path.join(root, 'src', rel)).href);
+    const vd = await load('videoDuration.js');
+    const orch = await load('orchestrator.js');
+    const ctl = await load('controller.js');
+    const store = await load('stateStore.js');
+    const cfg = await load('config.js');
+    mods.push(vd);
+    const file = path.join(videos, '88.mp4');
+    writeVideo(file, shortPad);
+    const log = { info() {}, warn() {}, error() {} };
+    const sync = async (acc = account, s = settings) => {
+      await orch.syncAccountFolder(acc, s, log);
+      await vd.waitForProbeQueueIdle();
+      await vd.flushDurationCache();
+    };
+    return { root, videos, file, account, settings, vd, orch, ctl, store, cfg, sync, setAccounts, state: () => store.getState(name) };
+  }
+
+  // 1) pre-upload 与 during-open
+  for (const mode of ['pre-upload', 'during-open']) {
+    const c = await setupCase(mode);
+    await c.sync();
+    const startId = fs.statSync(c.file, { bigint: true });
+    const swap = () => {
+      fs.renameSync(c.file, path.join(c.root, 'orig.mp4'));
+      writeVideo(c.file, longPad);
+      const nextId = fs.statSync(c.file, { bigint: true });
+      assert.equal(nextId.size, startId.size);
+      assert.equal(nextId.mtimeNs, startId.mtimeNs);
+      assert.notEqual(nextId.ino, startId.ino);
+    };
+    if (mode === 'pre-upload') {
+      swap();
+      await c.sync();
+    }
+    const beforeBin = recycled.length;
+    const uploads = [];
+    const clicks = [];
+    const adapters = new Map([['fake', {
+      async startProfile() { if (mode === 'during-open') swap(); return { wsEndpoint: 'fake' }; },
+      async stopProfile() {},
+    }]]);
+    now += 100;
+    await c.orch.tick(c.settings, [c.account], adapters, {
+      adapters,
+      connectBrowser: async () => ({ contexts: () => [{ pages: () => [{ url: () => '/tiktokstudio/upload' }] }], async close() {} }),
+      waitBetweenVideos: async () => {},
+      uploadCycle: async (ctx) => {
+        await ctx.beforeUpload();
+        uploads.push(await c.vd.getVideoDurationMs(c.file));
+        await ctx.beforePublishClick();
+        clicks.push(c.state().pendingDurationType);
+        return { published: true };
+      },
+    });
+    await c.sync();
+    const status = c.ctl.getStatus().accounts[0];
+    assert.deepEqual(uploads, []);
+    assert.deepEqual(clicks, []);
+    assert.equal(status.publishedToday, 0);
+    assert.equal(status.paused, false);
+    assert.equal(recycled.length, beforeBin);
+    assert.equal(fs.existsSync(c.file), true);
+    assert.equal(status.durationInventory.long, 1);
+    assert.equal(status.durationInventory.short, 0);
+  }
+
+  // 2) same-root 与 new-root
+  for (const mode of ['same-root', 'new-root']) {
+    const c = await setupCase(mode);
+    await c.sync();
+    const startId = fs.statSync(c.file, { bigint: true });
+    const beforeBin = recycled.length;
+    const adapters = new Map([['fake', { async startProfile() { return { wsEndpoint: 'fake' }; }, async stopProfile() {} }]]);
+    now += 100;
+    await c.orch.tick(c.settings, [c.account], adapters, {
+      adapters,
+      connectBrowser: async () => ({ contexts: () => [{ pages: () => [{ url: () => '/tiktokstudio/upload' }] }], async close() {} }),
+      waitBetweenVideos: async () => {},
+      uploadCycle: async (ctx) => {
+        await ctx.beforeUpload();
+        await ctx.beforePublishClick();
+        throw new Error('网络中断');
+      },
+    });
+    assert.equal(c.state().pauseCode, 'uncertain_publish');
+    const nextRoot = mode === 'new-root' ? path.join(c.root, 'different') : c.videos;
+    if (mode === 'new-root') {
+      fs.mkdirSync(nextRoot);
+      c.setAccounts([{ ...c.account, videoFolder: nextRoot }]);
+    } else {
+      fs.renameSync(c.file, path.join(c.root, 'orig.mp4'));
+    }
+    const current = path.join(nextRoot, '88.mp4');
+    writeVideo(current, longPad);
+    const nextId = fs.statSync(current, { bigint: true });
+    assert.equal(nextId.size, startId.size);
+    assert.equal(nextId.mtimeNs, startId.mtimeNs);
+    assert.notEqual(nextId.ino, startId.ino);
+
+    await c.ctl.resolveUncertain(mode, 'published');
+    const updatedAcc = c.cfg.loadAllAccounts()[0];
+    await c.sync(updatedAcc);
+    await c.sync(updatedAcc);
+
+    const day1Status = c.ctl.getStatus().accounts[0];
+    assert.equal(recycled.length, beforeBin);
+    assert.equal(fs.existsSync(current), true);
+    assert.equal(day1Status.publishedToday, 1);
+    assert.equal(day1Status.durationPublishedToday.short, 1);
+    assert.equal(day1Status.remaining, 1);
+    assert.equal(day1Status.durationInventory.long, 1);
+    assert.equal(day1Status.durationInventory.short, 0);
+    assert.equal(c.state().doneIndex, -1);
+    assert.ok(c.state().publishedProductIdsToday.includes('88'));
+
+    // 当日即使切为 0短1长 也不得突破同商品每日一次限制
+    const day1LongUploads = [];
+    const day1LongSettings = { ...c.settings, durationMix: { enabled: true, short: 0, long: 1, allowFallback: false } };
+    now += 100;
+    await c.orch.tick(day1LongSettings, [updatedAcc], adapters, {
+      adapters,
+      connectBrowser: async () => ({ contexts: () => [{ pages: () => [{ url: () => '/tiktokstudio/upload' }] }], async close() {} }),
+      waitBetweenVideos: async () => {},
+      uploadCycle: async (ctx) => {
+        await ctx.beforeUpload();
+        day1LongUploads.push(await c.vd.getVideoDurationMs(current));
+        await ctx.beforePublishClick();
+        return { published: true };
+      },
+    });
+    assert.deepEqual(day1LongUploads, []);
+
+    // 次日重置后切为 0短1长，新长视频正常发出并按长片记 1
+    now += DAY_MS;
+    const day2Uploads = [];
+    await c.orch.tick(day1LongSettings, [updatedAcc], adapters, {
+      adapters,
+      connectBrowser: async () => ({ contexts: () => [{ pages: () => [{ url: () => '/tiktokstudio/upload' }] }], async close() {} }),
+      waitBetweenVideos: async () => {},
+      uploadCycle: async (ctx) => {
+        await ctx.beforeUpload();
+        day2Uploads.push(await c.vd.getVideoDurationMs(current));
+        await ctx.beforePublishClick();
+        return { published: true };
+      },
+    });
+    assert.deepEqual(day2Uploads, [30000]);
+    assert.equal(c.state().publishedLongToday, 1);
+    assert.equal(c.state().publishedShortToday, 0);
+  }
+});

@@ -14,10 +14,18 @@ import { createAdapter } from './browserAdapters/index.js';
 import { createLogger } from './logger.js';
 import { isDeepStrictEqual } from 'node:util';
 import { getState as readState, hasStateFile, setState, pause, clearFailures, videoSnapshot } from './stateStore.js';
-import { scanDirectory, syncFilesIntoQueue, deletePublishedFile, captureFileIdentity } from './folderScanner.js';
+import {
+  scanDirectory,
+  syncFilesIntoQueue,
+  deletePublishedFile,
+  captureFileIdentity,
+  canonicalizeFolder,
+  matchesFileIdentity,
+} from './folderScanner.js';
 import {
   refreshVideoDurations,
   getDurationInfo,
+  getDurationCacheIdentity,
   removeItemDurationCache,
   classifyVideoDuration,
 } from './videoDuration.js';
@@ -261,7 +269,7 @@ async function moveBeforePublish(account, settings, attempt, err, log, accounts,
 
 function assertSelectedFileUnchanged(account, item) {
   const configured = loadAllAccounts().find((entry) => entry.name === account.name);
-  if (configured && configured.videoFolder !== account.videoFolder) {
+  if (configured && canonicalizeFolder(configured.videoFolder) !== canonicalizeFolder(account.videoFolder)) {
     const err = new Error(`上传前账号视频根目录已变化，放弃本次提交并等待重新扫描: ${item.relativePath}`);
     err.videoFileChanged = true;
     err.videoRootChanged = true;
@@ -273,8 +281,14 @@ function assertSelectedFileUnchanged(account, item) {
     err.videoFileChanged = true;
     throw err;
   }
-  if (identity.size !== (item.size || 0) || identity.mtimeMs !== (item.mtimeMs || 0)) {
+  if (!matchesFileIdentity(item, identity)) {
     const err = new Error(`上传前视频文件已被替换或修改，放弃本次提交并重新扫描: ${item.relativePath}`);
+    err.videoFileChanged = true;
+    throw err;
+  }
+  const probedIdentity = getDurationCacheIdentity(account, item);
+  if (probedIdentity && !matchesFileIdentity(probedIdentity, identity)) {
+    const err = new Error(`上传前视频文件与已识别时长的文件身份不一致，放弃本次提交并重新扫描: ${item.relativePath}`);
     err.videoFileChanged = true;
     throw err;
   }
@@ -283,10 +297,12 @@ function assertSelectedFileUnchanged(account, item) {
 
 function captureVerifiedFallbackIdentity(account, item) {
   const configured = loadAllAccounts().find((entry) => entry.name === account.name);
-  if (configured && configured.videoFolder !== account.videoFolder) return null;
+  if (configured && canonicalizeFolder(configured.videoFolder) !== canonicalizeFolder(account.videoFolder)) return null;
   const identity = captureFileIdentity(account.videoFolder, item);
   if (!identity) return null;
-  if (identity.size !== (item.size || 0) || identity.mtimeMs !== (item.mtimeMs || 0)) return null;
+  if (!matchesFileIdentity(item, identity)) return null;
+  const probedIdentity = getDurationCacheIdentity(account, item);
+  if (probedIdentity && !matchesFileIdentity(probedIdentity, identity)) return null;
   return identity;
 }
 
