@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
 import { pathToFileURL } from 'node:url';
 import {
   getVideoDurationMs,
@@ -380,4 +383,100 @@ test('在途探测在删除、改名、换根目录、移除文件时均作废�
   relPrune(10000);
   await mod.waitForProbeQueueIdle();
   assert.equal(mod.getProbeQueueStats().cacheEntryCount, 0);
+});
+
+test('混合分片 MP4（普通首段15s + moof分片续段15s）解析为 30000ms，并失效 v2 错误缓存', async (t) => {
+  const { root, mod } = await isolatedDuration(t);
+  const videos = path.join(root, 'videos');
+  fs.mkdirSync(videos);
+  const hybridPath = path.join(videos, 'hybrid.mp4');
+  fs.copyFileSync(path.join(fixturesDir, 'long-30s-hybrid.mp4'), hybridPath);
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(hybridPath, old, old);
+  const rec = makeRecord(videos, 'hybrid.mp4');
+
+  const ms = await getVideoDurationMs(hybridPath);
+  assert.ok(Math.abs(ms - 30000) <= 1, `期望约 30000ms，实际 ${ms}ms`);
+  assert.equal(classifyVideoDuration(ms, 15.5), 'long');
+
+  // 预置旧 version:2 错误缓存（15000ms），不得命中，扫描写路径应重建为 version:3 / 30000ms。
+  const cacheDir = path.join(root, 'state', 'cache');
+  const cacheFile = path.join(cacheDir, 'video-durations.json');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const key = `混合账号\0${path.resolve(videos).replace(/[\\/]+$/, '').toLowerCase()}\0hybrid.mp4`;
+  fs.writeFileSync(cacheFile, JSON.stringify({
+    version: 2,
+    entries: {
+      [key]: {
+        accountName: '混合账号', videoFolder: videos, relativePath: 'hybrid.mp4',
+        size: rec.size, mtimeMs: rec.mtimeMs, status: 'ok', durationMs: 15000,
+      },
+    },
+  }));
+  const account = { name: '混合账号', videoFolder: videos };
+  assert.equal(mod.getDurationInfo(account, rec).status, 'pending', '旧 version:2 缓存不得命中');
+  await mod.refreshVideoDurations(account, [rec], {}, { wait: true, stabilityWindowMs: 0, stabilityDelayMs: 0 });
+  const info = mod.getDurationInfo(account, rec);
+  assert.equal(info.status, 'ok');
+  assert.ok(Math.abs(info.durationMs - 30000) <= 1, `重建后期望约 30000ms，实际 ${info.durationMs}ms`);
+  assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version, 3);
+});
+
+test('GET /api/status 遇到旧版本缓存严格只读，不重写缓存也不修改账号状态', async (t) => {
+  const { root, mod } = await isolatedDuration(t);
+  const videos = path.join(root, 'videos');
+  const cfgDir = path.join(root, 'config');
+  const stateDir = path.join(root, 'state');
+  const cacheDir = path.join(stateDir, 'cache');
+  for (const d of [videos, cfgDir, cacheDir]) fs.mkdirSync(d, { recursive: true });
+  fs.copyFileSync(path.join(fixturesDir, 'short-10s.mp4'), path.join(videos, '88.mp4'));
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(path.join(videos, '88.mp4'), old, old);
+  const rec = makeRecord(videos, '88.mp4');
+  const account = { name: '只读测试', browser: 'fake', videoFolder: videos };
+  fs.writeFileSync(path.join(cfgDir, 'accounts.json'), JSON.stringify([account]));
+  fs.writeFileSync(path.join(cfgDir, 'settings.json'), JSON.stringify({
+    timezone: 'Asia/Manila', minIntervalMs: 1, maxIntervalMs: 2, dailyPublishLimit: 4,
+    shortVideoMaxSeconds: 15.5, durationMix: { enabled: true, short: 1, long: 0, allowFallback: false },
+    videoExtensions: ['.mp4'], postingSlots: { enabled: false }, postingWindow: { enabled: false },
+    notifications: { enabled: false }, deleteAfterPublish: true,
+  }));
+  const stateFile = path.join(stateDir, '只读测试.json');
+  fs.writeFileSync(stateFile, JSON.stringify({ publishDayKey: '2026-10-15', publishedToday: 2, items: [rec], doneIndex: -1 }));
+  const cacheFile = path.join(cacheDir, 'video-durations.json');
+  fs.writeFileSync(cacheFile, JSON.stringify({ version: 1, entries: {} }));
+
+  const sha = (p) => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+  const beforeCache = sha(cacheFile);
+  const beforeState = sha(stateFile);
+
+  const probe = createServer();
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const port = probe.address().port;
+  await new Promise((r) => probe.close(r));
+  const origPort = process.env.PORT;
+  process.env.PORT = String(port);
+  const { server } = await import(pathToFileURL(path.join(root, 'src', 'server.js')));
+  if (!server.listening) await once(server, 'listening');
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+    if (origPort === undefined) delete process.env.PORT;
+    else process.env.PORT = origPort;
+  });
+
+  const res = await fetch(`http://127.0.0.1:${port}/api/status`);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.durationMixPolicy, 'duration-mix-v1');
+  await new Promise((r) => setTimeout(r, 750));
+
+  assert.equal(sha(cacheFile), beforeCache, 'GET /api/status 不得重写旧版本缓存');
+  assert.equal(sha(stateFile), beforeState, 'GET /api/status 不得修改账号状态');
+  assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version, 1);
+
+  // 扫描写路径才负责落盘升级到 version:3
+  await mod.refreshVideoDurations(account, [rec], {}, { wait: true, stabilityWindowMs: 0, stabilityDelayMs: 0 });
+  assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version, 3);
 });

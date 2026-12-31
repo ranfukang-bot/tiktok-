@@ -14,7 +14,7 @@ import { createAdapter } from './browserAdapters/index.js';
 import { createLogger } from './logger.js';
 import { isDeepStrictEqual } from 'node:util';
 import { getState as readState, hasStateFile, setState, pause, clearFailures, videoSnapshot } from './stateStore.js';
-import { scanDirectory, syncFilesIntoQueue, deletePublishedFile, resolveItemPath } from './folderScanner.js';
+import { scanDirectory, syncFilesIntoQueue, deletePublishedFile, captureFileIdentity } from './folderScanner.js';
 import {
   refreshVideoDurations,
   getDurationInfo,
@@ -267,20 +267,27 @@ function assertSelectedFileUnchanged(account, item) {
     err.videoRootChanged = true;
     throw err;
   }
-  const absolutePath = resolveItemPath(account.videoFolder, item);
-  let info;
-  try {
-    info = fs.statSync(absolutePath);
-  } catch (statErr) {
-    const err = new Error(`上传前视频文件已不存在或无法读取，放弃本次提交并重新扫描: ${item.relativePath}`, { cause: statErr });
+  const identity = captureFileIdentity(account.videoFolder, item);
+  if (!identity) {
+    const err = new Error(`上传前视频文件已不存在或无法读取，放弃本次提交并重新扫描: ${item.relativePath}`);
     err.videoFileChanged = true;
     throw err;
   }
-  if (!info.isFile() || info.size !== (item.size || 0) || Math.round(info.mtimeMs) !== (item.mtimeMs || 0)) {
+  if (identity.size !== (item.size || 0) || identity.mtimeMs !== (item.mtimeMs || 0)) {
     const err = new Error(`上传前视频文件已被替换或修改，放弃本次提交并重新扫描: ${item.relativePath}`);
     err.videoFileChanged = true;
     throw err;
   }
+  return identity;
+}
+
+function captureVerifiedFallbackIdentity(account, item) {
+  const configured = loadAllAccounts().find((entry) => entry.name === account.name);
+  if (configured && configured.videoFolder !== account.videoFolder) return null;
+  const identity = captureFileIdentity(account.videoFolder, item);
+  if (!identity) return null;
+  if (identity.size !== (item.size || 0) || identity.mtimeMs !== (item.mtimeMs || 0)) return null;
+  return identity;
 }
 
 function remainingSlotsForAccount(state, settings, account, timezone, nowMs = Date.now(), activeSlot = null) {
@@ -381,6 +388,7 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
       }
 
       let publishAttempted = false;
+      let uploadedFileIdentity = null;
       let result;
       try {
         result = await uploadCycle({
@@ -395,7 +403,7 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
             const latest = getState(account.name);
             if (rolloverIfNewDay(latest, timezone)) setState(account.name, latest);
             assertProductCanPublish(latest, item.productId, timezone);
-            assertSelectedFileUnchanged(account, item);
+            uploadedFileIdentity = assertSelectedFileUnchanged(account, item);
           },
           beforePublishClick: async () => {
             // 第一条必须在节点内开始；本轮补发也通过同一套安全检查。
@@ -427,6 +435,8 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
               : (lockedDurationMs ? classifyVideoDuration(lockedDurationMs, shortMaxSeconds) : 'unknown');
             s.pendingDurationMs = lockedDurationMs;
             s.pendingDurationType = lockedDurationType;
+            // 同步落盘当次上传的原文件身份，自动确认或人工确认（含重启后）都按这份核实后再回收。
+            s.pendingFileIdentity = uploadedFileIdentity || captureVerifiedFallbackIdentity(account, item);
             setState(account.name, s);
           },
         });
@@ -461,12 +471,14 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
       const latest = getState(account.name);
       if (result.published) {
         latest.doneIndex = nextIdx;
-        // 在清掉 pendingSince / pendingDurationType 之前按实际发布尝试日期和锁定分类记账，跨午夜确认不扣新一天额度。
+        // 在清掉 pendingSince / pendingDurationType / pendingFileIdentity 之前保存原值，跨午夜确认不扣新一天额度。
+        const confirmedFileIdentity = latest.pendingFileIdentity;
         const countedToday = recordConfirmedQuota(latest, timezone, Date.now(), item.productId, latest.pendingDurationType);
         latest.pendingIndex = null;
         latest.pendingSince = null;
         latest.pendingDurationMs = null;
         latest.pendingDurationType = null;
+        latest.pendingFileIdentity = null;
         // 时间节点模式下由节点本身控制什么时候发，不能再叠一个随机间隔：
         // 那个间隔可能一睡就是两三个小时，足以让账号整个错过下一个节点。
         latest.nextTime = slot ? Date.now() : Date.now() + randomInterval(settings.minIntervalMs, settings.maxIntervalMs);
@@ -494,7 +506,9 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
           );
         }
         if (settings.deleteAfterPublish !== false) {
-          const removed = await deletePublishedFile(account.videoFolder, item, log);
+          const currentAccount = loadAllAccounts().find((a) => a.name === account.name);
+          const currentVideoFolder = currentAccount ? currentAccount.videoFolder : account.videoFolder;
+          const removed = await deletePublishedFile(currentVideoFolder, item, log, confirmedFileIdentity);
           if (removed) removeItemDurationCache(account, item);
         }
       } else {

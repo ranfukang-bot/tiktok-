@@ -252,6 +252,7 @@ export async function resolveUncertain(accountName, decision) {
     throw new Error(`账号 "${accountName}" 当前不是"发布结果不确定"状态`);
   }
   const settings = loadSettings();
+  const confirmedFileIdentity = state.pendingFileIdentity;
   let publishedItem = null;
   if (decision === 'published') {
     const uncertainIndex = state.doneIndex + 1;
@@ -294,13 +295,14 @@ export async function resolveUncertain(accountName, decision) {
   state.pendingSlot = null;
   state.pendingDurationMs = null;
   state.pendingDurationType = null;
+  state.pendingFileIdentity = null;
   setState(accountName, state);
 
   if (publishedItem && settings.deleteAfterPublish !== false) {
     const account = loadAllAccounts().find((a) => a.name === accountName);
     if (account) {
       const log = createLogger(accountName);
-      const removed = await deletePublishedFile(account.videoFolder, publishedItem, log);
+      const removed = await deletePublishedFile(account.videoFolder, publishedItem, log, confirmedFileIdentity);
       if (removed) removeItemDurationCache(account, publishedItem);
     }
   }

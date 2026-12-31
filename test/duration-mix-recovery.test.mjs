@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { registerHooks } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { currentDayKey, rolloverIfNewDay, recordConfirmedQuota } from '../src/dailyQuota.js';
 
@@ -503,4 +505,254 @@ test('旧版当日未分类差额在写盘时补齐 unknown 并持久化延期�
   assert.equal(rolloverIfNewDay(nextDayState, 'Asia/Manila', MANILA_NOON + DAY_MS), true);
   assert.equal(nextDayState.publishedUnknownToday, 0);
   assert.equal(nextDayState.legacyUnclassifiedToday, 0);
+});
+
+test('旧版状态首次正常写盘（暂停）即幂等补齐未知与延期字段，保留原商品与状态，次日清零', async (t) => {
+  const f = await recoveryFixture(t, { durationMix: { enabled: true, short: 1, long: 1, allowFallback: false } });
+  await f.addVideo('88.mp4', 'short-10s.mp4');
+  const filePath = path.join(f.videos, '88.mp4');
+  const st = fs.statSync(filePath);
+  const item = { filename: '88.mp4', relativePath: '88.mp4', productId: '88', size: st.size, mtimeMs: Math.round(st.mtimeMs) };
+  const stateFile = path.join(f.root, 'state', `${f.store.slug(f.account.name)}.json`);
+  const dayKey = currentDayKey('Asia/Manila', MANILA_NOON);
+  fs.writeFileSync(stateFile, JSON.stringify({
+    publishDayKey: dayKey,
+    publishedToday: 2,
+    items: [item],
+    doneIndex: -1,
+    publishedProductIdsToday: ['60', '70'],
+  }));
+
+  const rawBefore = fs.readFileSync(stateFile, 'utf8');
+  const apiBefore = f.controller.getStatus().accounts[0];
+  assert.equal(apiBefore.durationPublishedToday.unknown, 2);
+  assert.equal(apiBefore.durationMix.legacyDeferred, true);
+  assert.equal(fs.readFileSync(stateFile, 'utf8'), rawBefore, '只读查询不得写回账号状态');
+
+  // 第一次正常写状态（暂停）必须把未知与延期字段原子补齐落盘
+  f.controller.setAccountPaused(f.account.name, true);
+  const disk1 = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(disk1.publishedToday, 2);
+  assert.equal(disk1.publishedShortToday, 0);
+  assert.equal(disk1.publishedLongToday, 0);
+  assert.equal(disk1.publishedUnknownToday, 2);
+  assert.equal(disk1.legacyUnclassifiedToday, 2);
+  assert.deepEqual(disk1.publishedProductIdsToday, ['60', '70']);
+  assert.equal(f.controller.getStatus().accounts[0].durationMix.legacyDeferred, true);
+
+  // 继续并再次暂停必须幂等，不重复翻倍
+  f.controller.setAccountPaused(f.account.name, false);
+  f.controller.setAccountPaused(f.account.name, true);
+  const disk2 = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(disk2.publishedUnknownToday, 2);
+  assert.equal(disk2.legacyUnclassifiedToday, 2);
+
+  // 次日按账号时区清零
+  f.at(MANILA_NOON + DAY_MS);
+  const next = f.state();
+  assert.equal(rolloverIfNewDay(next, 'Asia/Manila', MANILA_NOON + DAY_MS), true);
+  f.store.setState(f.account.name, next);
+  const diskNext = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(diskNext.publishedToday, 0);
+  assert.equal(diskNext.publishedUnknownToday, 0);
+  assert.equal(diskNext.legacyUnclassifiedToday, 0);
+});
+
+test('混合分片 MP4 计入长视频库存，只发短视频配比下不得入选', async (t) => {
+  const f = await recoveryFixture(t, { durationMix: { enabled: true, short: 1, long: 0, allowFallback: false } });
+  await f.addVideo('88.mp4', 'long-30s-hybrid.mp4');
+  await f.syncAndProbe();
+  const inv = f.controller.getStatus().accounts[0].durationInventory;
+  assert.equal(inv.short, 0);
+  assert.equal(inv.long, 1);
+  const rt = f.makeRuntime(async ({ beforePublishClick }) => {
+    await beforePublishClick();
+    return { published: true };
+  });
+  await f.runTick(rt);
+  assert.equal(f.opens(), 0);
+  assert.equal(f.uploaded.length, 0);
+  assert.equal(f.state().publishedToday, 0);
+});
+
+test('deleteAfterPublish=true 时回收站严格核对原文件身份：未换片正常回收，同名替换、改根目录、缺失身份绝不误删', async (t) => {
+  const sandbox = fs.mkdtempSync(path.join(repo, '.scheduler-test-'));
+  const sandboxUrl = pathToFileURL(sandbox + path.sep).href;
+  const recycled = [];
+  const sha = (p) => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+  const shortSrc = path.join(fixturesDir, 'short-10s.mp4');
+  const longSrc = path.join(fixturesDir, 'long-30s-moov-end.mp4');
+  const shortHash = sha(shortSrc);
+  const longHash = sha(longSrc);
+  const writeVideo = (target, src) => {
+    fs.copyFileSync(src, target);
+    fs.utimesSync(target, 1700000000, 1700000000);
+  };
+  globalThis.__recoveryTestRecycle = async (file) => {
+    const resolved = fs.realpathSync(file);
+    assert.ok(resolved.startsWith(sandbox + path.sep));
+    recycled.push({ file: resolved, bytes: fs.statSync(resolved).size, hash: sha(resolved) });
+    fs.renameSync(resolved, path.join(sandbox, `mock-bin-${recycled.length}.mp4`));
+  };
+  const hooks = registerHooks({
+    load(url, context, next) {
+      if (url.startsWith(sandboxUrl) && url.endsWith('/src/trash.js')) {
+        return { shortCircuit: true, format: 'module', source: 'export const moveToTrash = globalThis.__recoveryTestRecycle;' };
+      }
+      return next(url, context);
+    },
+  });
+  const origNow = Date.now;
+  let now = MANILA_NOON;
+  Date.now = () => now;
+  const mods = [];
+  t.after(async () => {
+    Date.now = origNow;
+    for (const m of mods) await m.flushDurationCache();
+    hooks.deregister();
+    delete globalThis.__recoveryTestRecycle;
+    if (path.dirname(sandbox) === repo && path.basename(sandbox).startsWith('.scheduler-test-')) {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  async function setupCase(name) {
+    const root = path.join(sandbox, name);
+    const videos = path.join(root, 'videos');
+    const cfgDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    for (const d of [videos, cfgDir, stateDir]) fs.mkdirSync(d, { recursive: true });
+    fs.cpSync(path.join(repo, 'src'), path.join(root, 'src'), { recursive: true });
+    const account = { name, browser: 'fake', videoFolder: videos, problemFolder: path.join(root, 'bad') };
+    const settings = {
+      timezone: 'Asia/Manila', minIntervalMs: 1, maxIntervalMs: 2, dailyPublishLimit: 4,
+      shortVideoMaxSeconds: 15.5, durationMix: { enabled: true, short: 1, long: 0, allowFallback: false },
+      videoExtensions: ['.mp4'], postingSlots: { enabled: false }, postingWindow: { enabled: false },
+      notifications: { enabled: false }, deleteAfterPublish: true,
+    };
+    const setAccounts = (list) => fs.writeFileSync(path.join(cfgDir, 'accounts.json'), JSON.stringify(list));
+    setAccounts([account]);
+    fs.writeFileSync(path.join(cfgDir, 'settings.json'), JSON.stringify(settings));
+    const load = (rel, bust = '') => import(pathToFileURL(path.join(root, 'src', rel)).href + bust);
+    const vd = await load('videoDuration.js');
+    const orch = await load('orchestrator.js');
+    const ctl = await load('controller.js');
+    const store = await load('stateStore.js');
+    mods.push(vd);
+    const file = path.join(videos, '88.mp4');
+    writeVideo(file, shortSrc);
+    const log = { info() {}, warn() {}, error() {} };
+    const sync = async () => {
+      await orch.syncAccountFolder(account, settings, log);
+      await vd.waitForProbeQueueIdle();
+      await vd.flushDurationCache();
+    };
+    const clicks = [];
+    const tick = async (fn = async () => ({ published: true })) => {
+      const adapters = new Map([['fake', { async startProfile() { return { wsEndpoint: 'fake' }; }, async stopProfile() {} }]]);
+      now += 100;
+      await orch.tick(settings, [account], adapters, {
+        adapters,
+        connectBrowser: async () => ({ contexts: () => [{ pages: () => [{ url: () => '/tiktokstudio/upload' }] }], async close() {} }),
+        waitBetweenVideos: async () => {},
+        uploadCycle: async (ctx) => {
+          await ctx.beforeUpload();
+          await ctx.beforePublishClick();
+          clicks.push(store.getState(name).pendingDurationType);
+          return fn(ctx);
+        },
+      });
+    };
+    return { root, videos, file, account, settings, load, vd, orch, ctl, store, sync, tick, clicks, setAccounts, state: () => store.getState(name) };
+  }
+
+  // 1) intact：未换片时正常送入回收站
+  {
+    const c = await setupCase('intact');
+    await c.sync();
+    const before = recycled.length;
+    await c.tick();
+    assert.equal(recycled.length, before + 1);
+    assert.equal(recycled[before].hash, shortHash);
+    assert.equal(fs.existsSync(c.file), false);
+    assert.equal(c.state().publishedShortToday, 1);
+    assert.equal(c.state().publishedToday, 1);
+    assert.equal(c.state().pendingFileIdentity, null);
+  }
+
+  // 2) success-replaced：返回成功前被替换成同名 30s 长视频 -> 绝不回收新文件，记账一次且后续重扫可见新长视频
+  {
+    const c = await setupCase('success-replaced');
+    await c.sync();
+    const before = recycled.length;
+    await c.tick(async () => {
+      writeVideo(c.file, longSrc);
+      return { published: true };
+    });
+    assert.equal(recycled.length, before, '不得回收替换后的新文件');
+    assert.equal(sha(c.file), longHash);
+    assert.equal(c.state().publishedShortToday, 1);
+    assert.equal(c.state().publishedToday, 1);
+    assert.equal(c.state().pendingFileIdentity, null);
+    assert.equal(c.clicks.length, 1);
+    await c.sync();
+    const inv = c.ctl.getStatus().accounts[0].durationInventory;
+    assert.equal(inv.long, 1, '新长视频应作为新库存保留');
+    assert.ok(c.state().publishedProductIdsToday.includes('88'));
+  }
+
+  // 3) manual-replaced：发布结果不确定并模拟重启后先换片再人工确认 -> 绝不回收新文件
+  {
+    const c = await setupCase('manual-replaced');
+    await c.sync();
+    const before = recycled.length;
+    await c.tick(async () => { throw new Error('网络中断'); });
+    assert.equal(c.state().pauseCode, 'uncertain_publish');
+    assert.ok(c.state().pendingFileIdentity, 'pendingFileIdentity 必须随待确认状态落盘');
+    const restartedStore = await c.load('stateStore.js', '?restart-id=1');
+    assert.deepEqual(restartedStore.getState('manual-replaced').pendingFileIdentity, c.state().pendingFileIdentity);
+    writeVideo(c.file, longSrc);
+    await c.ctl.resolveUncertain('manual-replaced', 'published');
+    assert.equal(recycled.length, before);
+    assert.equal(sha(c.file), longHash);
+    assert.equal(c.state().publishedShortToday, 1);
+    assert.equal(c.state().publishedToday, 1);
+    assert.equal(c.state().pendingFileIdentity, null);
+  }
+
+  // 4) manual-new-root：等待确认期间变更根目录且新目录有同名同大小同修改时间视频 -> 绝不回收新目录或原目录文件
+  {
+    const c = await setupCase('manual-new-root');
+    await c.sync();
+    const before = recycled.length;
+    await c.tick(async () => { throw new Error('网络中断'); });
+    const newRoot = path.join(c.root, 'other');
+    fs.mkdirSync(newRoot);
+    const newFile = path.join(newRoot, '88.mp4');
+    writeVideo(newFile, shortSrc);
+    c.setAccounts([{ ...c.account, videoFolder: newRoot }]);
+    await c.ctl.resolveUncertain('manual-new-root', 'published');
+    assert.equal(recycled.length, before);
+    assert.equal(fs.existsSync(newFile), true);
+    assert.equal(fs.existsSync(c.file), true);
+    assert.equal(c.state().publishedShortToday, 1);
+    assert.equal(c.state().publishedToday, 1);
+    assert.equal(c.state().pendingFileIdentity, null);
+  }
+
+  // 5) 历史待确认记录缺失 pendingFileIdentity -> 不回收文件，但正常记账一次
+  {
+    const c = await setupCase('missing-identity');
+    await c.sync();
+    const before = recycled.length;
+    await c.tick(async () => { throw new Error('网络中断'); });
+    const s = c.state();
+    s.pendingFileIdentity = null;
+    c.store.setState('missing-identity', s);
+    await c.ctl.resolveUncertain('missing-identity', 'published');
+    assert.equal(recycled.length, before);
+    assert.equal(fs.existsSync(c.file), true);
+    assert.equal(c.state().publishedShortToday, 1);
+    assert.equal(c.state().publishedToday, 1);
+  }
 });

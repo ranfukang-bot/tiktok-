@@ -14,7 +14,7 @@ export const DEFAULT_ZERO_BYTE_GRACE_MS = 3_000;
 export const DEFAULT_RETRY_BACKOFF_MS = [30_000, 120_000, 600_000, 1_800_000, 3_600_000];
 export const DEFAULT_MAX_PROBE_RETRIES = 5;
 const CACHE_PERSIST_DEBOUNCE_MS = 300;
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // 独立放在 state/cache 下，与 state/<账号名>.json 账号状态文件物理隔离，绝不与历史同名账号冲突。
@@ -211,6 +211,35 @@ async function parseMvex(fh, box, deadline, state) {
   }
 }
 
+async function parseStts(fh, box, deadline) {
+  const avail = box.end - box.dataOffset;
+  if (avail < 8) return null;
+  const hdr = await readExact(fh, box.dataOffset, 8, deadline);
+  if (hdr.length < 8) return null;
+  const entryCount = hdr.readUInt32BE(4);
+  if (entryCount === 0) return { sampleCount: 0n, duration: 0n };
+  if (entryCount > 5_000_000) return null;
+  let remaining = entryCount;
+  let pos = box.dataOffset + 8;
+  let sampleCount = 0n;
+  let duration = 0n;
+  const chunkEntries = 4096;
+  while (remaining > 0 && pos + 8 <= box.end) {
+    const take = Math.min(remaining, chunkEntries, Math.floor((box.end - pos) / 8));
+    if (take <= 0) break;
+    const buf = await readExact(fh, pos, take * 8, deadline);
+    for (let i = 0; i < take; i++) {
+      const count = BigInt(buf.readUInt32BE(i * 8));
+      const delta = BigInt(buf.readUInt32BE(i * 8 + 4));
+      sampleCount += count;
+      duration += count * delta;
+    }
+    pos += take * 8;
+    remaining -= take;
+  }
+  return { sampleCount, duration };
+}
+
 async function parseMdia(fh, box, deadline, track) {
   let offset = box.dataOffset;
   let count = 0;
@@ -221,13 +250,34 @@ async function parseMdia(fh, box, deadline, track) {
       track.mdhd = await parseMdhd(fh, child, deadline);
     } else if (child.type === 'hdlr') {
       track.handlerType = await parseHdlr(fh, child, deadline);
+    } else if (child.type === 'minf') {
+      // 仅记录 stts 盒坐标，普通渐进式 MP4 无需额外读取，混合分片 MP4 才按需读取初始样本时长。
+      let mOff = child.dataOffset;
+      let mCount = 0;
+      while (mOff + 8 <= child.end && mCount++ < 256) {
+        const minfChild = await readBmffBoxHeader(fh, mOff, child.end, deadline);
+        if (!minfChild) break;
+        if (minfChild.type === 'stbl') {
+          let sOff = minfChild.dataOffset;
+          let sCount = 0;
+          while (sOff + 8 <= minfChild.end && sCount++ < 256) {
+            const stblChild = await readBmffBoxHeader(fh, sOff, minfChild.end, deadline);
+            if (!stblChild) break;
+            if (stblChild.type === 'stts') {
+              track.sttsBox = { dataOffset: stblChild.dataOffset, end: stblChild.end };
+            }
+            sOff = stblChild.end;
+          }
+        }
+        mOff = minfChild.end;
+      }
     }
     offset = child.end;
   }
 }
 
 async function parseTrak(fh, box, deadline) {
-  const track = { trackId: null, tkhdDuration: null, mdhd: null, handlerType: null };
+  const track = { trackId: null, tkhdDuration: null, mdhd: null, handlerType: null, sttsBox: null };
   let offset = box.dataOffset;
   let count = 0;
   while (offset + 8 <= box.end && count++ < 256) {
@@ -284,7 +334,38 @@ async function parseSidx(fh, box, deadline) {
   return { referenceId, timescale, subsegmentDuration: totalDuration, hasLeafRefs };
 }
 
-async function parseMoof(fh, box, deadline, trexDefaultDurations, fragmentTotals) {
+async function parseTrunDuration(fh, sub, deadline, defaultDur) {
+  const len = Math.min(20, sub.end - sub.dataOffset);
+  if (len < 8) return 0n;
+  const hdr = await readExact(fh, sub.dataOffset, len, deadline);
+  const flags = (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
+  const sampleCount = hdr.readUInt32BE(4);
+  const hasDataOffset = Boolean(flags & 0x000001);
+  const hasFirstFlags = Boolean(flags & 0x000004);
+  const hasDur = Boolean(flags & 0x000100);
+  const hasSize = Boolean(flags & 0x000200);
+  const hasFlags = Boolean(flags & 0x000400);
+  const hasCto = Boolean(flags & 0x000800);
+  if (!hasDur) return BigInt(sampleCount) * BigInt(defaultDur);
+  let sum = 0n;
+  const entrySize = (hasDur ? 4 : 0) + (hasSize ? 4 : 0) + (hasFlags ? 4 : 0) + (hasCto ? 4 : 0);
+  let pos = sub.dataOffset + 8 + (hasDataOffset ? 4 : 0) + (hasFirstFlags ? 4 : 0);
+  let rem = sampleCount;
+  const batch = Math.max(1, Math.floor(65536 / Math.max(4, entrySize)));
+  while (rem > 0 && pos + entrySize <= sub.end) {
+    const take = Math.min(rem, batch, Math.floor((sub.end - pos) / entrySize));
+    if (take <= 0) break;
+    const buf = await readExact(fh, pos, take * entrySize, deadline);
+    for (let i = 0; i < take; i++) {
+      sum += BigInt(buf.readUInt32BE(i * entrySize));
+    }
+    pos += take * entrySize;
+    rem -= take;
+  }
+  return sum;
+}
+
+async function parseMoof(fh, box, deadline, trexDefaultDurations, fragmentStats) {
   let offset = box.dataOffset;
   let count = 0;
   while (offset + 8 <= box.end && count++ < 1024) {
@@ -295,6 +376,8 @@ async function parseMoof(fh, box, deadline, trexDefaultDurations, fragmentTotals
       let tCount = 0;
       let trackId = null;
       let defaultDur = 0;
+      let tfdt = null;
+      const trunBoxes = [];
       while (tOff + 8 <= child.end && tCount++ < 512) {
         const sub = await readBmffBoxHeader(fh, tOff, child.end, deadline);
         if (!sub) break;
@@ -313,41 +396,44 @@ async function parseMoof(fh, box, deadline, trexDefaultDurations, fragmentTotals
               defaultDur = trexDefaultDurations.get(trackId) || 0;
             }
           }
-        } else if (sub.type === 'trun' && trackId) {
-          const len = Math.min(20, sub.end - sub.dataOffset);
-          if (len >= 8) {
-            const hdr = await readExact(fh, sub.dataOffset, len, deadline);
-            const flags = (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
-            const sampleCount = hdr.readUInt32BE(4);
-            const hasDataOffset = Boolean(flags & 0x000001);
-            const hasFirstFlags = Boolean(flags & 0x000004);
-            const hasDur = Boolean(flags & 0x000100);
-            const hasSize = Boolean(flags & 0x000200);
-            const hasFlags = Boolean(flags & 0x000400);
-            const hasCto = Boolean(flags & 0x000800);
-            let sum = 0n;
-            if (!hasDur) {
-              sum = BigInt(sampleCount) * BigInt(defaultDur);
-            } else {
-              const entrySize = (hasDur ? 4 : 0) + (hasSize ? 4 : 0) + (hasFlags ? 4 : 0) + (hasCto ? 4 : 0);
-              let pos = sub.dataOffset + 8 + (hasDataOffset ? 4 : 0) + (hasFirstFlags ? 4 : 0);
-              let rem = sampleCount;
-              const batch = Math.max(1, Math.floor(65536 / Math.max(4, entrySize)));
-              while (rem > 0 && pos + entrySize <= sub.end) {
-                const take = Math.min(rem, batch, Math.floor((sub.end - pos) / entrySize));
-                if (take <= 0) break;
-                const buf = await readExact(fh, pos, take * entrySize, deadline);
-                for (let i = 0; i < take; i++) {
-                  sum += BigInt(buf.readUInt32BE(i * entrySize));
-                }
-                pos += take * entrySize;
-                rem -= take;
-              }
+        } else if (sub.type === 'tfdt') {
+          const avail = sub.end - sub.dataOffset;
+          if (avail >= 8) {
+            const buf = await readExact(fh, sub.dataOffset, Math.min(12, avail), deadline);
+            const version = buf[0];
+            if (version === 0 && buf.length >= 8) {
+              tfdt = BigInt(buf.readUInt32BE(4));
+            } else if (version === 1 && buf.length >= 12) {
+              tfdt = buf.readBigUInt64BE(4);
             }
-            fragmentTotals.set(trackId, (fragmentTotals.get(trackId) || 0n) + sum);
           }
+        } else if (sub.type === 'trun') {
+          trunBoxes.push(sub);
         }
         tOff = sub.end;
+      }
+      if (trackId && trunBoxes.length > 0) {
+        let trafDur = 0n;
+        for (const trun of trunBoxes) {
+          trafDur += await parseTrunDuration(fh, trun, deadline, defaultDur);
+        }
+        let rec = fragmentStats.get(trackId);
+        if (!rec) {
+          rec = { summedDur: 0n, hasTfdt: false, minTfdt: 0n, maxTfdtEnd: 0n };
+          fragmentStats.set(trackId, rec);
+        }
+        rec.summedDur += trafDur;
+        if (tfdt !== null) {
+          const trafEnd = tfdt + trafDur;
+          if (!rec.hasTfdt) {
+            rec.hasTfdt = true;
+            rec.minTfdt = tfdt;
+            rec.maxTfdtEnd = trafEnd;
+          } else {
+            if (tfdt < rec.minTfdt) rec.minTfdt = tfdt;
+            if (trafEnd > rec.maxTfdtEnd) rec.maxTfdtEnd = trafEnd;
+          }
+        }
       }
     }
     offset = child.end;
@@ -433,17 +519,42 @@ async function parseMp4OrMovDurationMs(fh, fileSize, deadline) {
   const mvhdMs = mvhd ? durationFromScale(mvhd.duration, mvhd.timescale) : null;
   const mehdMs = mvhd && mehdDuration !== null ? durationFromScale(mehdDuration, mvhd.timescale) : null;
 
-  // 分片 MP4：按轨道聚合全部 moof/traf/trun 或全部叶子 sidx（不把音视频轨道时长相加）。
+  // 分片与混合分片 MP4：依据同一视频轨的初始样本(stts)与分片时间线(tfdt/trun/timescale)求完整时长，
+  // 既不漏算普通首段+分片续段的混合 MP4，也不把总片长与片段时长盲目相加或音视频双算。
   let moofMs = null;
   if (moofBoxes.length > 0 && !moofOverflow && tracks.length > 0) {
-    const totals = new Map();
+    const fragmentStats = new Map();
     for (const moof of moofBoxes) {
-      await parseMoof(fh, moof, deadline, trexDefaultDurations, totals);
+      await parseMoof(fh, moof, deadline, trexDefaultDurations, fragmentStats);
     }
-    const candidates = (videoTracks.length ? videoTracks : tracks).map((t) => {
-      const raw = totals.get(t.trackId);
-      return raw && t.mdhd?.timescale ? durationFromScale(raw, t.mdhd.timescale) : null;
-    });
+    const targetTracks = videoTracks.length ? videoTracks : tracks;
+    const candidates = [];
+    for (const t of targetTracks) {
+      if (!t.mdhd?.timescale) {
+        candidates.push(null);
+        continue;
+      }
+      const stts = t.sttsBox ? await parseStts(fh, t.sttsBox, deadline) : null;
+      const initialDur = stts && stts.sampleCount > 0n ? stts.duration : 0n;
+      const frag = fragmentStats.get(t.trackId);
+      let trackTicks;
+      if (!frag) {
+        trackTicks = initialDur > 0n ? initialDur : (t.mdhd.duration ? BigInt(t.mdhd.duration) : 0n);
+      } else {
+        const tfdtSpan = frag.hasTfdt && frag.maxTfdtEnd > frag.minTfdt ? (frag.maxTfdtEnd - frag.minTfdt) : 0n;
+        const fragDur = frag.summedDur > tfdtSpan ? frag.summedDur : tfdtSpan;
+        if (initialDur > 0n) {
+          if (frag.hasTfdt && frag.maxTfdtEnd > initialDur && frag.minTfdt <= initialDur + BigInt(t.mdhd.timescale) * 5n) {
+            trackTicks = frag.maxTfdtEnd;
+          } else {
+            trackTicks = initialDur + fragDur;
+          }
+        } else {
+          trackTicks = fragDur;
+        }
+      }
+      candidates.push(trackTicks > 0n ? durationFromScale(trackTicks, t.mdhd.timescale) : null);
+    }
     moofMs = pickMax(candidates);
   }
 
@@ -1079,6 +1190,7 @@ function sleepUnref(ms) {
 let cacheLoaded = false;
 let cacheData = { version: CACHE_VERSION, entries: {} };
 let cacheDirty = false;
+let cacheNeedsVersionRewrite = false;
 let persistTimer = null;
 let persistPromise = Promise.resolve();
 let persistWriteCount = 0;
@@ -1169,12 +1281,12 @@ function loadCacheSync(log = null) {
       throw new Error('缓存根结构无效');
     }
     if (raw.version !== CACHE_VERSION) {
-      // 解析器规则升级（例如修复分片 MP4 与 mdat 完整性校验）后丢弃旧版本缓存，自动重识别。
+      // 解析器规则升级后在内存中视为未命中；仅在扫描/写路径时落盘重写，保证 GET /api/status 严格只读。
       lastLoadWarning = `视频时长缓存版本已升级（${raw.version ?? '旧版'} → ${CACHE_VERSION}），已安全重建缓存`;
       if (log) log.info?.(lastLoadWarning);
       cacheData = { version: CACHE_VERSION, entries: {} };
-      cacheDirty = true;
-      schedulePersist();
+      cacheDirty = false;
+      cacheNeedsVersionRewrite = true;
       return cacheData;
     }
     const clean = {};
@@ -1182,14 +1294,23 @@ function loadCacheSync(log = null) {
       if (isValidCacheEntry(entry)) clean[key] = entry;
     }
     cacheData = { version: CACHE_VERSION, entries: clean };
+    cacheNeedsVersionRewrite = false;
   } catch (err) {
     lastLoadWarning = `视频时长缓存文件已损坏，已安全重置并自动重建（不影响账号发布历史）：${err.message}`;
     if (log) log.warn(lastLoadWarning);
     else console.warn(lastLoadWarning);
     cacheData = { version: CACHE_VERSION, entries: {} };
     cacheDirty = false;
+    cacheNeedsVersionRewrite = true;
   }
   return cacheData;
+}
+
+function markCacheVersionUpgradedIfNeeded() {
+  if (!cacheNeedsVersionRewrite) return;
+  cacheNeedsVersionRewrite = false;
+  cacheDirty = true;
+  schedulePersist();
 }
 
 async function retryFileBusyAsync(operation) {
@@ -1299,6 +1420,7 @@ export function getLastCacheLoadWarning() {
 
 export function pruneAccountDurationCache(accountName, videoFolder, activeItems = []) {
   const data = loadCacheSync();
+  markCacheVersionUpgradedIfNeeded();
   const folderKey = normalizeFolderKey(videoFolder);
   const activeByKey = new Map();
   for (const item of activeItems || []) {
@@ -1367,6 +1489,7 @@ export function pruneAccountDurationCache(accountName, videoFolder, activeItems 
 
 export function removeAccountDurationCache(accountName) {
   const data = loadCacheSync();
+  markCacheVersionUpgradedIfNeeded();
   // 递增账号代数，立即作废所有在途、稳定等待及排队中的旧任务（无论成功或失败都不得写回）。
   bumpAccountGeneration(accountName);
   let removed = 0;
@@ -1411,6 +1534,7 @@ export function removeAccountDurationCache(accountName) {
 export function renameAccountDurationCache(fromName, toName) {
   if (!fromName || !toName || fromName === toName) return 0;
   const data = loadCacheSync();
+  markCacheVersionUpgradedIfNeeded();
   bumpAccountGeneration(fromName);
   bumpAccountGeneration(toName);
   let renamed = 0;
@@ -1459,6 +1583,7 @@ export function renameAccountDurationCache(fromName, toName) {
 export function removeItemDurationCache(account, item) {
   if (!account?.name || !account?.videoFolder || !item?.relativePath) return false;
   const data = loadCacheSync();
+  markCacheVersionUpgradedIfNeeded();
   const key = makeCacheKey(account.name, account.videoFolder, item.relativePath);
   clearStabilizing(key);
   nextVersion(key);
@@ -1676,6 +1801,7 @@ async function runSingleTask(task) {
     nextRetryAt: null,
     updatedAt: Date.now(),
   };
+  cacheNeedsVersionRewrite = false;
   cacheDirty = true;
   schedulePersist();
 }
@@ -1701,6 +1827,7 @@ function recordFailure(data, task, message, retryBackoffMs, maxRetries) {
     nextRetryAt: failCount >= maxRetries ? null : now + delay,
     updatedAt: now,
   };
+  cacheNeedsVersionRewrite = false;
   cacheDirty = true;
   schedulePersist();
 }
@@ -1740,6 +1867,7 @@ export function waitForProbeQueueIdle() {
 
 export function refreshVideoDurations(account, items = [], settings = {}, options = {}) {
   const data = loadCacheSync(options.log);
+  markCacheVersionUpgradedIfNeeded();
   const accountName = account?.name;
   const videoFolder = account?.videoFolder;
   if (!accountName || !videoFolder) return { enqueued: 0, pruned: 0 };
@@ -1822,6 +1950,7 @@ export function resetDurationCacheForTests({ deleteFile = false } = {}) {
   cacheLoaded = false;
   cacheData = { version: CACHE_VERSION, entries: {} };
   cacheDirty = false;
+  cacheNeedsVersionRewrite = false;
   lastLoadWarning = null;
   stabilizingKeys.clear();
   stabilizingMetaMap.clear();

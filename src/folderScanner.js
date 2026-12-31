@@ -1,4 +1,5 @@
-import { readdir, stat, access } from 'node:fs/promises';
+import fs from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { moveToTrash } from './trash.js';
 
@@ -43,16 +44,116 @@ export function resolveItemPath(videoFolder, item) {
   return path.join(videoFolder, item.relativePath.split('/').join(path.sep));
 }
 
+function normalizeCanonicalPath(targetPath) {
+  let normalized = path.normalize(path.resolve(targetPath));
+  const root = path.parse(normalized).root;
+  while (normalized.length > root.length && (normalized.endsWith('/') || normalized.endsWith('\\'))) {
+    normalized = normalized.slice(0, -1);
+  }
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function canonicalizeFolder(folderPath) {
+  try {
+    return normalizeCanonicalPath(fs.realpathSync(folderPath));
+  } catch {
+    return normalizeCanonicalPath(path.resolve(folderPath));
+  }
+}
+
+function isPathInsideFolder(canonicalFolder, filePath) {
+  let normFile;
+  try {
+    normFile = normalizeCanonicalPath(fs.realpathSync(filePath));
+  } catch {
+    normFile = normalizeCanonicalPath(path.resolve(filePath));
+  }
+  const rel = path.relative(canonicalFolder, normFile);
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+// 捕获当次上传原文件的精确身份（含规范化根目录、相对路径、大小、修改时间及可选文件ID），
+// 供自动确认与人工确认共用，防止同名替换或切换根目录后误删新视频。
+export function captureFileIdentity(videoFolder, item) {
+  if (typeof videoFolder !== 'string' || !videoFolder.trim()) return null;
+  if (typeof item?.relativePath !== 'string' || !item.relativePath.trim()) return null;
+  try {
+    const canonicalFolder = canonicalizeFolder(videoFolder);
+    const absolutePath = resolveItemPath(videoFolder, item);
+    if (!isPathInsideFolder(canonicalFolder, absolutePath)) return null;
+    const regular = fs.statSync(absolutePath);
+    if (!regular.isFile()) return null;
+    const big = fs.statSync(absolutePath, { bigint: true });
+    return {
+      videoFolder,
+      canonicalFolder,
+      relativePath: item.relativePath,
+      size: regular.size,
+      mtimeMs: Math.round(regular.mtimeMs),
+      mtimeNs: typeof big.mtimeNs === 'bigint' ? big.mtimeNs.toString() : null,
+      ino: typeof big.ino === 'bigint' && big.ino > 0n ? big.ino.toString() : null,
+      dev: typeof big.dev === 'bigint' && big.dev > 0n ? big.dev.toString() : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isValidExpectedIdentity(expectedIdentity, item) {
+  if (!expectedIdentity || typeof expectedIdentity !== 'object' || Array.isArray(expectedIdentity)) return false;
+  if (typeof expectedIdentity.videoFolder !== 'string' || !expectedIdentity.videoFolder.trim()) return false;
+  if (typeof expectedIdentity.canonicalFolder !== 'string' || !expectedIdentity.canonicalFolder.trim()) return false;
+  if (typeof expectedIdentity.relativePath !== 'string' || !expectedIdentity.relativePath.trim()) return false;
+  if (!Number.isFinite(expectedIdentity.size) || expectedIdentity.size < 0) return false;
+  if (!Number.isFinite(expectedIdentity.mtimeMs)) return false;
+  if (expectedIdentity.relativePath !== item?.relativePath) return false;
+  return true;
+}
+
 // 确认发布成功后把源文件送进回收站，让文件夹本身就是"待发布清单"：夹子里还有视频
 // 就是没发完，没了就该加新的。用回收站而不是永久删除，误删还能捞回来。
+// 必须先核对保存的原文件身份（规范化根目录、相对路径、大小、mtimeMs/mtimeNs、ino/dev），
+// 身份缺失、根目录已变更或文件已被替换时绝不回收，仅记录警告日志以免误删新视频。
 // 删除失败(文件被占用/权限问题/当前系统不支持回收站)只当警告处理，不能因为这个
 // 收尾动作失败就把整条发布流程搞挂——发布本身已经成功了。
-export async function deletePublishedFile(videoFolder, item, log) {
-  const absolutePath = resolveItemPath(videoFolder, item);
+export async function deletePublishedFile(videoFolder, item, log, expectedIdentity) {
+  const rel = item?.relativePath || item?.filename || '';
+  if (!isValidExpectedIdentity(expectedIdentity, item)) {
+    if (log) log.warn(`原文件身份缺失或无法核实，为避免误删新视频，跳过移入回收站: ${rel}`);
+    return false;
+  }
+  const currentCanonicalFolder = typeof videoFolder === 'string' && videoFolder.trim()
+    ? canonicalizeFolder(videoFolder)
+    : '';
+  if (!currentCanonicalFolder || currentCanonicalFolder !== expectedIdentity.canonicalFolder) {
+    if (log) log.warn(`账号视频根目录已变更，无法安全核实原文件，跳过移入回收站: ${rel}`);
+    return false;
+  }
+  const absolutePath = resolveItemPath(expectedIdentity.videoFolder, item);
+  let regular;
+  let big;
   try {
-    await access(absolutePath);
-  } catch {
-    return true; // 已经不在了(比如手动删过)，等于达到目的
+    regular = fs.statSync(absolutePath);
+    big = fs.statSync(absolutePath, { bigint: true });
+  } catch (err) {
+    if (err?.code === 'ENOENT') return true; // 已经不在了(比如手动删过)，等于达到目的
+    if (log) log.warn(`无法核实待回收原文件状态，跳过移入回收站: ${rel} - ${err.message}`);
+    return false;
+  }
+  if (!regular.isFile() || !isPathInsideFolder(expectedIdentity.canonicalFolder, absolutePath)) {
+    if (log) log.warn(`待回收目标路径异常或不在原根目录内，跳过移入回收站: ${rel}`);
+    return false;
+  }
+  const mtimeMsMatch = Math.round(regular.mtimeMs) === expectedIdentity.mtimeMs;
+  const mtimeNsMatch = expectedIdentity.mtimeNs == null || typeof big.mtimeNs !== 'bigint'
+    || big.mtimeNs.toString() === expectedIdentity.mtimeNs;
+  const inoMatch = expectedIdentity.ino == null || typeof big.ino !== 'bigint' || big.ino <= 0n
+    || big.ino.toString() === expectedIdentity.ino;
+  const devMatch = expectedIdentity.dev == null || typeof big.dev !== 'bigint' || big.dev <= 0n
+    || big.dev.toString() === expectedIdentity.dev;
+  if (regular.size !== expectedIdentity.size || !mtimeMsMatch || !mtimeNsMatch || !inoMatch || !devMatch) {
+    if (log) log.warn(`目标文件已被替换或修改（身份不匹配），跳过移入回收站以免误删新视频: ${rel}`);
+    return false;
   }
   try {
     await moveToTrash(absolutePath);

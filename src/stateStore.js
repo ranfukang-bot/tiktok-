@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { renameAccountDurationCache } from './videoDuration.js';
+import { reconcileLegacyPublishedCounts } from './dailyQuota.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATE_DIR = path.join(__dirname, '..', 'state');
@@ -87,6 +88,7 @@ function defaultState() {
     pendingSlot: null,
     pendingDurationMs: null,
     pendingDurationType: null,
+    pendingFileIdentity: null,
     updatedAt: Date.now(),
   };
 }
@@ -117,6 +119,9 @@ export function getState(accountName) {
 
 export function setState(accountName, state) {
   if (!existsSync(STATE_DIR)) mkdirSync(STATE_DIR, { recursive: true });
+  // 任何正常写状态入口（暂停、继续、同步、待确认、发布成功等）均幂等补齐旧版当日未分类差额，
+  // 保持磁盘账本与 API 展示一致；纯读路径 getState()/GET /api/status 不触发写入。
+  reconcileLegacyPublishedCounts(state);
   state.updatedAt = Date.now();
   atomicWriteFileSync(statePath(accountName), JSON.stringify(state, null, 2));
 }
