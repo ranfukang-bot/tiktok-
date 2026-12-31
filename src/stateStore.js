@@ -76,6 +76,7 @@ function defaultState() {
     publishedShortToday: 0,
     publishedLongToday: 0,
     publishedUnknownToday: 0,
+    legacyUnclassifiedToday: 0,
     // 独立于文件队列保存，已发布视频被回收、重新扫描或重启后仍能限制同产品。
     publishedProductIdsToday: [],
     // 固定时间节点模式：今天已经用掉了哪几个节点(存节点的开始时间，如 "19:30")。
@@ -174,7 +175,7 @@ export function validateAccountNames(accounts) {
   for (const account of accounts) {
     const key = slug(account.name).toLowerCase();
     if (seen.has(key)) throw new Error(`账号名称对应同一个状态文件："${seen.get(key)}" 和 "${account.name}"，请换一个名称`);
-    if (['joblist', 'product-verdicts', 'moved-videos', 'video-durations'].includes(key)) throw new Error(`账号名称 "${account.name}" 与系统状态文件重名，请换一个名称`);
+    if (['joblist', 'product-verdicts', 'moved-videos'].includes(key)) throw new Error(`账号名称 "${account.name}" 与系统状态文件重名，请换一个名称`);
     seen.set(key, account.name);
   }
 }

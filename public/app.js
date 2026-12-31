@@ -412,6 +412,25 @@ function renderAccounts() {
       const tz = runtime.timezone || 'Asia/Jakarta';
       stateHtml = `<span class="state off" title="按 ${escapeAttr(tz)} 的时间算，过了当地0点自动刷新">今日额度已满 ${runtime.publishedToday}/${runtime.dailyLimit}</span>`;
       edge = 'idle';
+    } else if (runtime.durationWaitReason === 'duration_quota_complete') {
+      const tip = runtime.durationMix
+        ? `今日配比目标已完成（${runtime.durationPublishedToday?.short ?? 0}/${runtime.durationMix.shortTarget} 短、${runtime.durationPublishedToday?.long ?? 0}/${runtime.durationMix.longTarget} 长）`
+        : '今日配比已完成';
+      stateHtml = `<span class="state off" title="${escapeAttr(tip)}">今日配比已完成</span>`;
+      edge = 'idle';
+    } else if (runtime.durationWaitReason === 'waiting_duration_probe') {
+      const tip = runtime.durationWaitMessage || '正在识别视频时长，稍后继续选片';
+      stateHtml = `<span class="state processing" title="${escapeAttr(tip)}">等待识别视频时长</span>`;
+      edge = 'warn';
+    } else if (runtime.durationWaitReason === 'duration_shortage') {
+      const tip = runtime.durationWaitMessage || '当前缺少符合配比条件的视频，等待补充';
+      let shortLabel = '等待补充视频';
+      if (tip.includes('等待补充短视频') && tip.includes('等待补充长视频')) shortLabel = '等待补充长短视频';
+      else if (tip.includes('等待补充短视频')) shortLabel = '等待补充短视频';
+      else if (tip.includes('等待补充长视频')) shortLabel = '等待补充长视频';
+      else if (tip.includes('今日暂无可发商品')) shortLabel = '今日暂无可发商品';
+      stateHtml = `<span class="state off" title="${escapeAttr(tip)}">${shortLabel}</span>`;
+      edge = 'idle';
     } else if (runtime.productLimitReached) {
       const tz = runtime.timezone || 'Asia/Jakarta';
       stateHtml = `<span class="state off" title="剩余视频的产品今天都已发过；按 ${escapeAttr(tz)} 过了当地0点恢复资格，仍按原发布计划执行。加入今天未发过的产品可继续排队。">同产品今日已发，等待次日</span>`;
@@ -453,8 +472,16 @@ function renderAccounts() {
     const mixTargetsActive = Boolean(mix?.enabled && !mix?.legacyDeferred);
     let durationHtml = '';
     if (runtime && !corrupt && inv) {
-      const shortNoProduct = inv.short > 0 && inv.shortPublishable === 0;
-      const longNoProduct = inv.long > 0 && inv.longPublishable === 0;
+      const shortProductHint = inv.short > 0
+        ? (inv.shortPublishable === 0
+          ? '<span class="dur-warn-inline">今日暂无可发商品</span>'
+          : `<span class="ac-dur-stat">可发 <strong>${inv.shortPublishableProducts ?? 0}</strong>品</span>`)
+        : '';
+      const longProductHint = inv.long > 0
+        ? (inv.longPublishable === 0
+          ? '<span class="dur-warn-inline">今日暂无可发商品</span>'
+          : `<span class="ac-dur-stat">可发 <strong>${inv.longPublishableProducts ?? 0}</strong>品</span>`)
+        : '';
       const nextLabel = runtime.nextDurationType === 'short' ? '短视频' : runtime.nextDurationType === 'long' ? '长视频' : '';
       const hasFoot = Boolean(nextLabel || inv.unknown > 0 || inv.failed > 0);
       const footHtml = hasFoot
@@ -467,7 +494,8 @@ function renderAccounts() {
       const legacyNote = mix?.legacyDeferred && mix.unclassifiedLegacyToday > 0
         ? `<div class="ac-dur-note">今日另有 ${mix.unclassifiedLegacyToday} 条历史视频未分类（配比次日生效）</div>`
         : (pubDur.unknown > 0 ? `<div class="ac-dur-note">今日另有 ${pubDur.unknown} 条未分类</div>` : '');
-      const waitNote = !runtime.paused && !runtime.quotaExhausted && runtime.durationWaitMessage
+      const waitNote = !runtime.paused && !runtime.quotaExhausted &&
+        runtime.durationWaitReason !== 'duration_quota_complete' && runtime.durationWaitMessage
         ? `<div class="ac-dur-wait">${escapeHtml(runtime.durationWaitMessage)}</div>`
         : '';
       durationHtml = `
@@ -477,13 +505,13 @@ function renderAccounts() {
               <span class="dur-badge short">短视频</span>
               <span class="ac-dur-stat">库存 <strong>${inv.short}</strong>条</span>
               <span class="ac-dur-stat">今日 ${mixTargetsActive ? `<strong>${pubDur.short}</strong>/${mix.shortTarget}` : `<strong>${pubDur.short}</strong>`}</span>
-              ${shortNoProduct ? '<span class="dur-warn-inline">今日暂无可发商品</span>' : ''}
+              ${shortProductHint}
             </div>
             <div class="ac-dur-row">
               <span class="dur-badge long">长视频</span>
               <span class="ac-dur-stat">库存 <strong>${inv.long}</strong>条</span>
               <span class="ac-dur-stat">今日 ${mixTargetsActive ? `<strong>${pubDur.long}</strong>/${mix.longTarget}` : `<strong>${pubDur.long}</strong>`}</span>
-              ${longNoProduct ? '<span class="dur-warn-inline">今日暂无可发商品</span>' : ''}
+              ${longProductHint}
             </div>
           </div>
           ${footHtml}

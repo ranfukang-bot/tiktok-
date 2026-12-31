@@ -210,3 +210,54 @@ test('全局设置与单账号弹窗：快捷配比、预计顺序、超额拦�
   assert.deepEqual(savedPayloads.accounts.accounts[0].durationMix, { mode: 'custom', short: 1, long: 3, allowFallback: true });
   assert.deepEqual(errors, []);
 });
+
+test('主状态标签按 durationWaitReason 正确展示且无矛盾倒计时；显示可发独立商品数；暂停/重试/处理中优先级不变', async (t) => {
+  const { page, errors } = await openConsole(t);
+  await page.evaluate(() => {
+    const base = {
+      browser: 'bitbrowser', videoFolder: 'C:\\Videos\\test',
+      total: 10, doneIndex: -1, remaining: 10, publishedToday: 0, dailyLimit: 4,
+      paused: false, processing: false, retryAt: null,
+      timezone: 'Asia/Manila', timezoneSource: 'global',
+      inPostingWindow: true, nextTime: Date.now() - 1000,
+      scheduleMode: 'window', slotsUsedToday: 0, slotsTotal: 0, missedSlotsToday: 0,
+      durationMix: { enabled: true, mode: 'custom', source: 'custom', shortTarget: 2, longTarget: 2, allowFallback: false, legacyDeferred: false, unclassifiedLegacyToday: 0 },
+      durationPublishedToday: { short: 0, long: 0, unknown: 0 },
+      nextDurationType: null, nextDurationIsFallback: false,
+    };
+    accountsConfig = [
+      { name: '缺短', browser: 'bitbrowser', videoFolder: 'C:\\v\\1' },
+      { name: '已完成', browser: 'bitbrowser', videoFolder: 'C:\\v\\2' },
+      { name: '识别中', browser: 'bitbrowser', videoFolder: 'C:\\v\\3' },
+      { name: '暂停优先', browser: 'bitbrowser', videoFolder: 'C:\\v\\4' },
+    ];
+    statusData = {
+      running: true,
+      durationSummary: { total: 24, short: 8, long: 14, unknown: 2, failed: 0 },
+      accounts: [
+        { ...base, name: '缺短', durationInventory: { short: 0, long: 6, unknown: 0, failed: 0, shortPublishable: 0, longPublishable: 6, shortPublishableProducts: 0, longPublishableProducts: 2, failedVideos: [] }, durationWaitReason: 'duration_shortage', durationWaitMessage: '等待补充短视频，今日还缺2条' },
+        { ...base, name: '已完成', publishedToday: 2, durationPublishedToday: { short: 1, long: 1, unknown: 0 }, durationMix: { ...base.durationMix, shortTarget: 1, longTarget: 1 }, durationInventory: { short: 4, long: 4, unknown: 0, failed: 0, shortPublishable: 4, longPublishable: 4, shortPublishableProducts: 2, longPublishableProducts: 1, failedVideos: [] }, durationWaitReason: 'duration_quota_complete', durationWaitMessage: '今日配比已完成' },
+        { ...base, name: '识别中', durationInventory: { short: 0, long: 0, unknown: 2, failed: 0, shortPublishable: 0, longPublishable: 0, shortPublishableProducts: 0, longPublishableProducts: 0, failedVideos: [] }, durationWaitReason: 'waiting_duration_probe', durationWaitMessage: '正在识别视频时长，稍后继续选片' },
+        { ...base, name: '暂停优先', paused: true, pauseReason: '人工暂停', durationInventory: { short: 4, long: 4, unknown: 0, failed: 0, shortPublishable: 4, longPublishable: 4, shortPublishableProducts: 1, longPublishableProducts: 1, failedVideos: [] }, durationWaitReason: 'duration_shortage', durationWaitMessage: '等待补充短视频，今日还缺1条' },
+      ],
+    };
+    renderStats();
+    renderAccounts();
+  });
+
+  const cards = page.locator('.account-card');
+  const s0 = await cards.nth(0).locator('.state').innerText();
+  const s1 = await cards.nth(1).locator('.state').innerText();
+  const s2 = await cards.nth(2).locator('.state').innerText();
+  const s3 = await cards.nth(3).locator('.state').innerText();
+  assert.equal(s0, '等待补充短视频');
+  assert.equal(s1, '今日配比已完成');
+  assert.equal(s2, '等待识别视频时长');
+  assert.equal(s3, '已暂停');
+  for (const txt of [s0, s1, s2, s3]) assert.equal(txt.includes('后发下一条'), false);
+
+  // 同商品多条视频必须准确显示独立可发商品数，不把 6 条误显示成 6 品
+  const t0 = await cards.nth(0).innerText();
+  assert.match(t0, /长视频[\s\S]*库存 6条[\s\S]*可发 2品/);
+  assert.deepEqual(errors, []);
+});

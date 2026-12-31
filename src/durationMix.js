@@ -224,12 +224,14 @@ export function getTodayDurationCounts(state, timezone, nowMs = Date.now()) {
   const short = Math.max(0, Number(state.publishedShortToday) || 0);
   const long = Math.max(0, Number(state.publishedLongToday) || 0);
   const recordedUnknown = Math.max(0, Number(state.publishedUnknownToday) || 0);
-  const unclassifiedLegacyToday = Math.max(0, publishedToday - (short + long + recordedUnknown));
+  const persistedLegacy = Math.max(0, Number(state.legacyUnclassifiedToday) || 0);
+  const gap = Math.max(0, publishedToday - (short + long + recordedUnknown));
+  const unclassifiedLegacyToday = persistedLegacy + gap;
   return {
     publishedToday,
     short,
     long,
-    unknown: recordedUnknown + unclassifiedLegacyToday,
+    unknown: recordedUnknown + gap,
     recordedUnknown,
     unclassifiedLegacyToday,
   };
@@ -345,6 +347,7 @@ export function selectNextPublishableVideo({
     failedPublishable: 0,
     shortPublishableProducts: 0,
     longPublishableProducts: 0,
+    publishableProducts: 0,
     failedVideos: [],
   };
 
@@ -403,6 +406,8 @@ export function selectNextPublishableVideo({
 
   inventory.shortPublishableProducts = shortProducts.size;
   inventory.longPublishableProducts = longProducts.size;
+  const allPublishableProducts = new Set([...shortProducts, ...longProducts]);
+  inventory.publishableProducts = allPublishableProducts.size;
 
   const onlyShort = new Set();
   for (const id of shortProducts) if (!longProducts.has(id)) onlyShort.add(id);
@@ -472,7 +477,7 @@ export function selectNextPublishableVideo({
       durationMs: null,
       isFallback: false,
       reason: 'duration_quota_complete',
-      waitMessage: '',
+      waitMessage: '今日配比已完成',
     };
   }
 

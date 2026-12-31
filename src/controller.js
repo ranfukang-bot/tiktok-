@@ -205,6 +205,7 @@ export function getStatus() {
           longPublishable: inv.longPublishable,
           shortPublishableProducts: inv.shortPublishableProducts,
           longPublishableProducts: inv.longPublishableProducts,
+          publishableProducts: inv.publishableProducts,
           failedVideos: inv.failedVideos,
         },
         durationPublishedToday: {

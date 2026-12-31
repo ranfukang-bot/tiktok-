@@ -1,4 +1,5 @@
 import { chromium } from 'playwright-core';
+import fs from 'node:fs';
 import {
   loadSettings,
   loadAccounts,
@@ -13,7 +14,7 @@ import { createAdapter } from './browserAdapters/index.js';
 import { createLogger } from './logger.js';
 import { isDeepStrictEqual } from 'node:util';
 import { getState as readState, hasStateFile, setState, pause, clearFailures, videoSnapshot } from './stateStore.js';
-import { scanDirectory, syncFilesIntoQueue, deletePublishedFile } from './folderScanner.js';
+import { scanDirectory, syncFilesIntoQueue, deletePublishedFile, resolveItemPath } from './folderScanner.js';
 import {
   refreshVideoDurations,
   getDurationInfo,
@@ -258,26 +259,58 @@ async function moveBeforePublish(account, settings, attempt, err, log, accounts,
   }
 }
 
-function remainingSlotsForAccount(state, settings, account, timezone, nowMs = Date.now()) {
+function assertSelectedFileUnchanged(account, item) {
+  const configured = loadAllAccounts().find((entry) => entry.name === account.name);
+  if (configured && configured.videoFolder !== account.videoFolder) {
+    const err = new Error(`上传前账号视频根目录已变化，放弃本次提交并等待重新扫描: ${item.relativePath}`);
+    err.videoFileChanged = true;
+    err.videoRootChanged = true;
+    throw err;
+  }
+  const absolutePath = resolveItemPath(account.videoFolder, item);
+  let info;
+  try {
+    info = fs.statSync(absolutePath);
+  } catch (statErr) {
+    const err = new Error(`上传前视频文件已不存在或无法读取，放弃本次提交并重新扫描: ${item.relativePath}`, { cause: statErr });
+    err.videoFileChanged = true;
+    throw err;
+  }
+  if (!info.isFile() || info.size !== (item.size || 0) || Math.round(info.mtimeMs) !== (item.mtimeMs || 0)) {
+    const err = new Error(`上传前视频文件已被替换或修改，放弃本次提交并重新扫描: ${item.relativePath}`);
+    err.videoFileChanged = true;
+    throw err;
+  }
+}
+
+function remainingSlotsForAccount(state, settings, account, timezone, nowMs = Date.now(), activeSlot = null) {
   const plan = resolvePostingPlan(settings);
   if (plan.mode !== 'slots') return Infinity;
   const dayKey = currentDayKey(timezone, nowMs);
   const usedKeys = state.publishDayKey === dayKey ? state.slotsUsedToday || [] : [];
-  return evaluateSlots({
+  const decision = evaluateSlots({
     nowMs,
     timezone,
     dayKey,
     slots: plan.slots,
     accountName: account.name,
     usedKeys,
-  }).remainingSlots;
+  });
+  // 同窗口补发跨过原节点截止时间时仍占用原节点一次，计算后续稀缺商品保留额度时不能把原节点漏算。
+  if (activeSlot && activeSlot.key) {
+    const alreadyCounted = activeSlot.dayKey === dayKey &&
+      !usedKeys.includes(activeSlot.key) &&
+      nowMs < activeSlot.endMs;
+    if (!alreadyCounted) return decision.remainingSlots + 1;
+  }
+  return decision.remainingSlots;
 }
 
-function evaluateAccountSelection(state, settings, account, timezone, nowMs = Date.now(), { remainingSlotsToday } = {}) {
+function evaluateAccountSelection(state, settings, account, timezone, nowMs = Date.now(), { remainingSlotsToday, activeSlot = null } = {}) {
   validateAccountDurationMix(settings, account);
   const slotsLeft = remainingSlotsToday !== undefined
     ? remainingSlotsToday
-    : remainingSlotsForAccount(state, settings, account, timezone, nowMs);
+    : remainingSlotsForAccount(state, settings, account, timezone, nowMs, activeSlot);
   return selectNextPublishableVideo({
     state,
     settings,
@@ -289,9 +322,9 @@ function evaluateAccountSelection(state, settings, account, timezone, nowMs = Da
   });
 }
 
-function eligibleSelection(state, settings, account, timezone) {
+function eligibleSelection(state, settings, account, timezone, activeSlot = null) {
   if (rolloverIfNewDay(state, timezone)) setState(account.name, state);
-  return evaluateAccountSelection(state, settings, account, timezone, Date.now());
+  return evaluateAccountSelection(state, settings, account, timezone, Date.now(), { activeSlot });
 }
 
 async function processAccountOnce(account, settings, adapter, log, slot, accounts, attempt, {
@@ -299,7 +332,7 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
   uploadCycle = runOneUploadCycle, moveOptions, waitBetweenVideos = sleep,
 } = {}, shouldContinue = () => true) {
   const timezone = resolveTimezone(settings, account);
-  if (!eligibleSelection(getState(account.name), settings, account, timezone).eligible) return;
+  if (!eligibleSelection(getState(account.name), settings, account, timezone, slot).eligible) return;
 
   const key = profileKey(account);
   if (activeProfiles.has(key) || pendingClosures.has(key)) return;
@@ -320,10 +353,11 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
       checks: settings.checks,
     };
 
+    let fileChangeRetries = 0;
     while (!moved || shouldContinue()) {
       const state = getState(account.name);
       if (state.paused || Number.isInteger(state.pendingIndex)) break;
-      const selection = eligibleSelection(state, settings, account, timezone);
+      const selection = eligibleSelection(state, settings, account, timezone, slot);
       if (!selection.eligible) break;
       const eligibleIndex = selection.index;
 
@@ -356,11 +390,12 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
           config,
           log,
           beforeUpload: () => {
-            // 开浏览器、等页面可能耗时，必须在真正提交视频文件前再检查准入。
+            // 开浏览器、等页面可能耗时，必须在真正提交视频文件前再检查准入及文件身份未变。
             if (!moved) assertSlotCanStartUpload(slot, Date.now());
             const latest = getState(account.name);
             if (rolloverIfNewDay(latest, timezone)) setState(account.name, latest);
             assertProductCanPublish(latest, item.productId, timezone);
+            assertSelectedFileUnchanged(account, item);
           },
           beforePublishClick: async () => {
             // 第一条必须在节点内开始；本轮补发也通过同一套安全检查。
@@ -398,13 +433,27 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
       } catch (err) {
         // 点过发布的错误仍归为发布结果不确定，绝不移走视频。
         err.publishAttempted = publishAttempted;
+        if (!publishAttempted && err.videoFileChanged) {
+          log.info(err.message);
+          attempt.item = null;
+          removeItemDurationCache(account, item);
+          if (err.videoRootChanged) break;
+          await syncAccountFolder(account, settings, log, { quiet: true }).catch(() => {});
+          fileChangeRetries += 1;
+          if (fileChangeRetries >= 2) break;
+          const current = getState(account.name);
+          if (current.paused || Number.isInteger(current.pendingIndex)) break;
+          if (!moved && slot && Date.now() >= slot.endMs) break;
+          if (!eligibleSelection(current, settings, account, timezone, slot).eligible) break;
+          continue;
+        }
         const outcome = await moveBeforePublish(account, settings, attempt, err, log, accounts, moveOptions);
         if (!outcome) throw err;
         if (outcome.paused) break;
         moved = outcome;
         const current = getState(account.name);
         if (current.paused || Number.isInteger(current.pendingIndex)) break;
-        if (!eligibleSelection(current, settings, account, timezone).eligible) break;
+        if (!eligibleSelection(current, settings, account, timezone, slot).eligible) break;
         if (shouldContinue()) await waitBetweenVideos(randomInterval(10000, 30000));
         continue;
       }

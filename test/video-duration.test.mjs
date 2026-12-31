@@ -140,7 +140,7 @@ test('损坏视频和0字节视频识别失败且不归类为短视频，并按�
   assert.equal(inv.failed, 3);
   assert.equal(inv.failedVideos.length, 3);
   assert.match(inv.failedVideos.find((v) => v.filename === 'empty.mp4').reason, /0字节/);
-  assert.match(inv.failedVideos.find((v) => v.filename === 'truncated.mp4').reason, /moov/);
+  assert.match(inv.failedVideos.find((v) => v.filename === 'truncated.mp4').reason, /容器被截断（mdat|moov/);
 
   // 退避期内再次刷新不重复读取
   const before = mod.getProbeQueueStats().totalProbesStarted;
@@ -237,4 +237,147 @@ test('syncFilesIntoQueue 保留已有 durationMs 元数据', () => {
   syncFilesIntoQueue(state, records);
   assert.equal(state.items[0].durationMs, 29870);
   assert.equal(state.items[1].productId, '200');
+});
+
+test('分片 MP4（单轨 6 段与音视频双轨 12 段 sidx）均按完整时间线识别，不误判首段或音视频双算', async () => {
+  const single = await getVideoDurationMs(path.join(fixturesDir, 'long-30s-frag.mp4'));
+  assert.equal(single, 30000);
+  assert.equal(classifyVideoDuration(single, 15.5), 'long');
+
+  const av = await getVideoDurationMs(path.join(fixturesDir, 'long-30s-frag-av.mp4'));
+  assert.ok(Math.abs(av - 30023) <= 5, `期望约 30023ms，实际 ${av}ms`);
+  assert.equal(classifyVideoDuration(av, 15.5), 'long');
+});
+
+test('截断/空媒体负载（空 mdat、仅头 WebM、截断或无 movi AVI）一律拒绝，不归类为可发短视频', async (t) => {
+  const { root, mod } = await isolatedDuration(t);
+  const videos = path.join(root, 'videos');
+  fs.mkdirSync(videos);
+
+  // 1) MP4 截至 mdat 头部（0 字节媒体负载）
+  const shortBuf = fs.readFileSync(path.join(fixturesDir, 'short-10s.mp4'));
+  const mdatIx = shortBuf.indexOf('mdat');
+  assert.ok(mdatIx > 0);
+  const truncMdat = path.join(videos, 'trunc-mdat.mp4');
+  fs.writeFileSync(truncMdat, shortBuf.subarray(0, mdatIx + 4));
+
+  // 2) MP4 mdat 声明长度 8（即负载为 0 字节，未越界但无任何媒体数据）
+  const zeroMdat = path.join(videos, 'zero-mdat.mp4');
+  const beforeMdat = shortBuf.subarray(0, mdatIx - 4);
+  const emptyMdatBox = Buffer.from([0, 0, 0, 8, 0x6d, 0x64, 0x61, 0x74]);
+  fs.writeFileSync(zeroMdat, Buffer.concat([beforeMdat, emptyMdatBox]));
+
+  // 3) 仅包含头的 WebM（不含 Cluster）
+  const webmBuf = fs.readFileSync(path.join(fixturesDir, 'short-12s.webm'));
+  const clusterIx = webmBuf.indexOf(Buffer.from([0x1f, 0x43, 0xb6, 0x75]));
+  assert.ok(clusterIx > 0);
+  const truncWebm = path.join(videos, 'no-cluster.webm');
+  fs.writeFileSync(truncWebm, webmBuf.subarray(0, clusterIx));
+
+  // 4) 截断 AVI（声明长度大于实际文件长度）
+  const aviBuf = fs.readFileSync(path.join(fixturesDir, 'long-60s.avi'));
+  const truncAvi = path.join(videos, 'trunc.avi');
+  fs.writeFileSync(truncAvi, aviBuf.subarray(0, 200));
+
+  const old = new Date(Date.now() - 60_000);
+  for (const fp of [truncMdat, zeroMdat, truncWebm, truncAvi]) {
+    fs.utimesSync(fp, old, old);
+    await assert.rejects(() => getVideoDurationMs(fp));
+  }
+
+  const account = { name: '空媒体测试', videoFolder: videos };
+  const items = ['trunc-mdat.mp4', 'zero-mdat.mp4', 'no-cluster.webm', 'trunc.avi'].map((n) => makeRecord(videos, n));
+  await mod.refreshVideoDurations(account, items, {}, {
+    wait: true, stabilityWindowMs: 0, zeroByteGraceMs: 0, retryBackoffMs: [60_000],
+  });
+  const inv = mod.getDurationInventory({ items, doneIndex: -1 }, account, { shortVideoMaxSeconds: 15.5 });
+  assert.equal(inv.short, 0);
+  assert.equal(inv.long, 0);
+  assert.equal(inv.failed, 4);
+});
+
+test('旧版缓存 schema(version:1) 升级后自动丢弃重建，避免继续命中错误旧时长', async (t) => {
+  const { root, mod } = await isolatedDuration(t);
+  const videos = path.join(root, 'videos');
+  fs.mkdirSync(videos);
+  const fp = path.join(videos, 'frag.mp4');
+  fs.copyFileSync(path.join(fixturesDir, 'long-30s-frag.mp4'), fp);
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(fp, old, old);
+  const rec = makeRecord(videos, 'frag.mp4');
+
+  const cacheDir = path.join(root, 'state', 'cache');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const key = `升级账号\0${path.resolve(videos).replace(/[\\/]+$/, '').toLowerCase()}\0frag.mp4`;
+  fs.writeFileSync(path.join(cacheDir, 'video-durations.json'), JSON.stringify({
+    version: 1,
+    entries: {
+      [key]: {
+        accountName: '升级账号', videoFolder: videos, relativePath: 'frag.mp4',
+        size: rec.size, mtimeMs: rec.mtimeMs, status: 'ok', durationMs: 5000,
+      },
+    },
+  }));
+  const account = { name: '升级账号', videoFolder: videos };
+  assert.equal(mod.getDurationInfo(account, rec).status, 'pending', '旧 version:1 缓存不得命中');
+  await mod.refreshVideoDurations(account, [rec], {}, { wait: true, stabilityWindowMs: 0, stabilityDelayMs: 0 });
+  assert.equal(mod.getDurationInfo(account, rec).durationMs, 30000);
+});
+
+test('在途探测在删除、改名、换根目录、移除文件时均作废，成功与失败均不得写回旧缓存', async (t) => {
+  const { root, mod } = await isolatedDuration(t);
+  const v1 = path.join(root, 'v1');
+  const v2 = path.join(root, 'v2');
+  fs.mkdirSync(v1);
+  fs.mkdirSync(v2);
+  fs.copyFileSync(path.join(fixturesDir, 'short-10s.mp4'), path.join(v1, 'a.mp4'));
+  fs.copyFileSync(path.join(fixturesDir, 'short-10s.mp4'), path.join(v1, 'b.mp4'));
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(path.join(v1, 'a.mp4'), old, old);
+  fs.utimesSync(path.join(v1, 'b.mp4'), old, old);
+  const recA = makeRecord(v1, 'a.mp4');
+  const recB = makeRecord(v1, 'b.mp4');
+
+  // 1) 删除账号作废在途成功与失败任务（一次传入 [recA, recB]，避免二次 refresh 触发 prune 作废 recA）
+  const gates = [];
+  const started = [];
+  const probeFn = (fp) => new Promise((resolve, reject) => {
+    const name = path.basename(fp);
+    started.push(name);
+    gates.push(() => name === 'b.mp4' ? reject(new Error('probe boom')) : resolve(10000));
+  });
+  const delAcc = { name: '待删号', videoFolder: v1 };
+  mod.refreshVideoDurations(delAcc, [recA, recB], {}, { stabilityWindowMs: 0, stabilityDelayMs: 0, probeFn });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(started.length, 2);
+  mod.removeAccountDurationCache(delAcc.name);
+  gates.splice(0).forEach((fn) => fn());
+  await mod.waitForProbeQueueIdle();
+  await mod.flushDurationCache();
+  assert.equal(mod.getProbeQueueStats().cacheEntryCount, 0);
+
+  // 2) 改名与换根目录作废在途任务
+  let relRename;
+  const renAcc = { name: '原名号', videoFolder: v1 };
+  mod.refreshVideoDurations(renAcc, [recA], {}, {
+    stabilityWindowMs: 0, stabilityDelayMs: 0,
+    probeFn: () => new Promise((res) => { relRename = res; }),
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  mod.renameAccountDurationCache('原名号', '新名号');
+  relRename(10000);
+  await mod.waitForProbeQueueIdle();
+  assert.equal(mod.getProbeQueueStats().cacheEntryCount, 0);
+
+  let relPrune;
+  const rootAcc = { name: '换目录号', videoFolder: v1 };
+  mod.refreshVideoDurations(rootAcc, [recA], {}, {
+    stabilityWindowMs: 0, stabilityDelayMs: 0,
+    probeFn: () => new Promise((res) => { relPrune = res; }),
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  mod.pruneAccountDurationCache(rootAcc.name, v2, []);
+  relPrune(10000);
+  await mod.waitForProbeQueueIdle();
+  assert.equal(mod.getProbeQueueStats().cacheEntryCount, 0);
 });

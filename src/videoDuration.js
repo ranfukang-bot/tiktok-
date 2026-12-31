@@ -14,9 +14,11 @@ export const DEFAULT_ZERO_BYTE_GRACE_MS = 3_000;
 export const DEFAULT_RETRY_BACKOFF_MS = [30_000, 120_000, 600_000, 1_800_000, 3_600_000];
 export const DEFAULT_MAX_PROBE_RETRIES = 5;
 const CACHE_PERSIST_DEBOUNCE_MS = 300;
+const CACHE_VERSION = 2;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CACHE_DIR = path.join(__dirname, '..', 'state');
+// 独立放在 state/cache 下，与 state/<账号名>.json 账号状态文件物理隔离，绝不与历史同名账号冲突。
+const CACHE_DIR = path.join(__dirname, '..', 'state', 'cache');
 const CACHE_PATH = path.join(CACHE_DIR, 'video-durations.json');
 
 // ==================== 纯分类与阈值工具 ====================
@@ -251,6 +253,7 @@ async function parseSidx(fh, box, deadline) {
   const headerLen = Math.min(32, avail);
   const hdr = await readExact(fh, box.dataOffset, headerLen, deadline);
   const version = hdr[0];
+  const referenceId = hdr.readUInt32BE(4);
   const timescale = hdr.readUInt32BE(8);
   if (timescale <= 0) return null;
   const refCountOffset = version === 0 ? 22 : 30;
@@ -259,6 +262,7 @@ async function parseSidx(fh, box, deadline) {
   if (refCount <= 0 || refCount > 50_000) return null;
   const refsStart = box.dataOffset + refCountOffset + 2;
   let totalDuration = 0n;
+  let hasLeafRefs = false;
   let remaining = refCount;
   let pos = refsStart;
   const chunkEntries = 2048;
@@ -267,12 +271,17 @@ async function parseSidx(fh, box, deadline) {
     if (take <= 0) break;
     const buf = await readExact(fh, pos, take * 12, deadline);
     for (let i = 0; i < take; i++) {
-      totalDuration += BigInt(buf.readUInt32BE(i * 12 + 4));
+      const refWord0 = buf.readUInt32BE(i * 12);
+      // 仅累加 reference_type === 0 的叶子媒体段，避免重复统计嵌套 sidx。
+      if ((refWord0 & 0x80000000) === 0) {
+        totalDuration += BigInt(buf.readUInt32BE(i * 12 + 4));
+        hasLeafRefs = true;
+      }
     }
     pos += take * 12;
     remaining -= take;
   }
-  return durationFromScale(totalDuration, timescale);
+  return { referenceId, timescale, subsegmentDuration: totalDuration, hasLeafRefs };
 }
 
 async function parseMoof(fh, box, deadline, trexDefaultDurations, fragmentTotals) {
@@ -353,18 +362,24 @@ async function parseMp4OrMovDurationMs(fh, fileSize, deadline) {
   const trexDefaultDurations = new Map();
   const tracks = [];
   let sawMoov = false;
-  let sidxDurationMs = null;
+  let totalMdatPayloadBytes = 0;
+  const sidxEntries = [];
   const moofBoxes = [];
+  let moofOverflow = false;
+  const MAX_TOP_BOXES = 16_384;
 
-  while (offset + 8 <= fileSize && boxCount < 16_384) {
+  // 始终遍历全部顶层盒（仅读 8-16B 盒头并跳过 mdat 负载），以验证媒体完整性并汇总全部 fMP4 分片。
+  while (offset + 8 <= fileSize && boxCount < MAX_TOP_BOXES) {
     const box = await readBmffBoxHeader(fh, offset, fileSize, deadline);
     if (!box) break;
     if (boxCount === 0 && !VALID_BMFF_TOP_TYPES.has(box.type)) {
       throw new Error(`不是有效的 MP4/MOV 容器（首盒类型为 ${box.type}）`);
     }
+    if (box.truncated) {
+      throw new Error(`MP4/MOV 容器被截断（${box.type} 盒声明范围超出文件大小，文件可能损坏或未写完）`);
+    }
     boxCount += 1;
     if (box.type === 'moov') {
-      if (box.truncated) throw new Error('MP4/MOV 元数据盒(moov)被截断，文件可能未写完或已损坏');
       sawMoov = true;
       let childOff = box.dataOffset;
       let childCount = 0;
@@ -372,6 +387,9 @@ async function parseMp4OrMovDurationMs(fh, fileSize, deadline) {
       while (childOff + 8 <= box.end && childCount++ < 4096) {
         const child = await readBmffBoxHeader(fh, childOff, box.end, deadline);
         if (!child) break;
+        if (child.truncated) {
+          throw new Error(`MP4/MOV 元数据子盒(${child.type})被截断，文件可能损坏或未写完`);
+        }
         if (child.type === 'mvhd') {
           mvhd = await parseMvhd(fh, child, deadline);
         } else if (child.type === 'trak') {
@@ -382,37 +400,85 @@ async function parseMp4OrMovDurationMs(fh, fileSize, deadline) {
         childOff = child.end;
       }
       if (state.mehdDuration !== null) mehdDuration = state.mehdDuration;
-      // 已经有有效 mvhd 时长则立即返回，无需扫描文件剩余部分。
-      const fastMs = mvhd ? durationFromScale(mvhd.duration, mvhd.timescale) : null;
-      if (fastMs !== null) return fastMs;
-      if (mvhd && mehdDuration !== null) {
-        const mehdMs = durationFromScale(mehdDuration, mvhd.timescale);
-        if (mehdMs !== null) return mehdMs;
-      }
-    } else if (box.type === 'sidx' && !box.truncated && sidxDurationMs === null) {
-      sidxDurationMs = await parseSidx(fh, box, deadline);
-    } else if (box.type === 'moof' && !box.truncated && moofBoxes.length < 4096) {
-      moofBoxes.push(box);
+    } else if (box.type === 'mdat') {
+      totalMdatPayloadBytes += Math.max(0, box.end - box.dataOffset);
+    } else if (box.type === 'sidx') {
+      const sidx = await parseSidx(fh, box, deadline);
+      if (sidx && sidx.hasLeafRefs) sidxEntries.push(sidx);
+    } else if (box.type === 'moof') {
+      if (moofBoxes.length < 16_384) moofBoxes.push(box);
+      else moofOverflow = true;
     }
     if (box.end <= offset) break;
     offset = box.end;
   }
 
+  if (boxCount >= MAX_TOP_BOXES && offset < fileSize) {
+    throw new Error('MP4/MOV 顶层盒数量超出解析上限，无法可靠读取完整时长');
+  }
+  if (offset < fileSize && fileSize - offset < 8) {
+    throw new Error('MP4/MOV 尾部盒头不完整（文件可能损坏或未写完）');
+  }
   if (!sawMoov) {
     throw new Error('未找到视频时长元数据（缺少 moov 盒，文件可能损坏或未写完）');
   }
-  if (mvhd) {
-    const ms = durationFromScale(mvhd.duration, mvhd.timescale);
-    if (ms !== null) return ms;
-    if (mehdDuration !== null) {
-      const mehdMs = durationFromScale(mehdDuration, mvhd.timescale);
-      if (mehdMs !== null) return mehdMs;
-    }
+  if (totalMdatPayloadBytes <= 0) {
+    throw new Error('MP4/MOV 缺少有效媒体数据（mdat 为空，文件可能损坏或未写完）');
   }
 
-  // 回退：优先视频轨 mdhd -> tkhd -> 任意轨 mdhd
   const pickMax = (list) => list.reduce((best, v) => (v !== null && (best === null || v > best) ? v : best), null);
   const videoTracks = tracks.filter((t) => t.handlerType === 'vide');
+  const videoTrackIds = new Set(videoTracks.map((t) => t.trackId).filter((id) => Number.isFinite(id)));
+
+  const mvhdMs = mvhd ? durationFromScale(mvhd.duration, mvhd.timescale) : null;
+  const mehdMs = mvhd && mehdDuration !== null ? durationFromScale(mehdDuration, mvhd.timescale) : null;
+
+  // 分片 MP4：按轨道聚合全部 moof/traf/trun 或全部叶子 sidx（不把音视频轨道时长相加）。
+  let moofMs = null;
+  if (moofBoxes.length > 0 && !moofOverflow && tracks.length > 0) {
+    const totals = new Map();
+    for (const moof of moofBoxes) {
+      await parseMoof(fh, moof, deadline, trexDefaultDurations, totals);
+    }
+    const candidates = (videoTracks.length ? videoTracks : tracks).map((t) => {
+      const raw = totals.get(t.trackId);
+      return raw && t.mdhd?.timescale ? durationFromScale(raw, t.mdhd.timescale) : null;
+    });
+    moofMs = pickMax(candidates);
+  }
+
+  let sidxMs = null;
+  if (sidxEntries.length > 0) {
+    const perTrackMs = new Map();
+    for (const entry of sidxEntries) {
+      const ms = (Number(entry.subsegmentDuration) / entry.timescale) * 1000;
+      if (Number.isFinite(ms) && ms > 0) {
+        perTrackMs.set(entry.referenceId, (perTrackMs.get(entry.referenceId) || 0) + ms);
+      }
+    }
+    const preferredIds = videoTrackIds.size > 0
+      ? [...perTrackMs.keys()].filter((id) => videoTrackIds.has(id))
+      : [];
+    const idsToCheck = preferredIds.length > 0 ? preferredIds : [...perTrackMs.keys()];
+    const rawMax = pickMax(idsToCheck.map((id) => perTrackMs.get(id) ?? null));
+    if (rawMax !== null && rawMax > 0) sidxMs = Math.round(rawMax);
+  }
+
+  // 分片 MP4 优先使用完整时间线聚合结果，避免把仅包含首段的 mvhd/sidx 当成整片时长。
+  if (moofBoxes.length > 0) {
+    const fragMs = moofMs !== null ? moofMs : sidxMs;
+    if (fragMs !== null && mvhdMs !== null) return Math.max(mvhdMs, fragMs);
+    if (fragMs !== null) return fragMs;
+    if (mehdMs !== null && mvhdMs !== null) return Math.max(mvhdMs, mehdMs);
+    if (mehdMs !== null) return mehdMs;
+    if (mvhdMs !== null) return mvhdMs;
+  } else {
+    if (mvhdMs !== null) return mvhdMs;
+    if (mehdMs !== null) return mehdMs;
+    if (sidxMs !== null) return sidxMs;
+  }
+
+  // 回退：优先视频轨 mdhd -> tkhd -> 任意轨 mdhd -> tkhd
   const videoMdhdMs = pickMax(videoTracks.map((t) => t.mdhd ? durationFromScale(t.mdhd.duration, t.mdhd.timescale) : null));
   if (videoMdhdMs !== null) return videoMdhdMs;
   if (mvhd) {
@@ -424,22 +490,6 @@ async function parseMp4OrMovDurationMs(fh, fileSize, deadline) {
   if (mvhd) {
     const anyTkhdMs = pickMax(tracks.map((t) => t.tkhdDuration != null ? durationFromScale(t.tkhdDuration, mvhd.timescale) : null));
     if (anyTkhdMs !== null) return anyTkhdMs;
-  }
-
-  // 分片 MP4：sidx 或 moof/traf/trun 累加
-  if (sidxDurationMs !== null) return sidxDurationMs;
-  if (moofBoxes.length > 0 && tracks.length > 0) {
-    const totals = new Map();
-    for (const moof of moofBoxes) {
-      await parseMoof(fh, moof, deadline, trexDefaultDurations, totals);
-    }
-    const candidates = (videoTracks.length ? videoTracks : tracks)
-      .map((t) => {
-        const raw = totals.get(t.trackId);
-        return raw && t.mdhd?.timescale ? durationFromScale(raw, t.mdhd.timescale) : null;
-      });
-    const fragMs = pickMax(candidates);
-    if (fragMs !== null) return fragMs;
   }
 
   throw new Error('未找到有效的视频时长元数据（文件可能损坏或缺少时长字段）');
@@ -659,10 +709,14 @@ async function parseWebmDurationMs(fh, fileSize, deadline) {
   if (!segment || segment.id !== EBML_ID_SEGMENT) {
     throw new Error('WebM/MKV 缺少 Segment 节点');
   }
+  if (segment.size !== null && segment.dataOffset + segment.size > fileSize) {
+    throw new Error('WebM/MKV 容器被截断（Segment 声明范围超出文件大小，文件可能损坏或未写完）');
+  }
 
   let timestampScale = 1_000_000;
   let infoDuration = null;
   let sawInfo = false;
+  let sawCluster = false;
   let cuesMaxTime = null;
   let seekPositions = {};
   const clusters = [];
@@ -677,18 +731,19 @@ async function parseWebmDurationMs(fh, fileSize, deadline) {
       const info = await parseEbmlInfo(fh, child, deadline);
       timestampScale = info.timestampScale;
       infoDuration = info.duration;
-      if (infoDuration !== null) {
-        const ms = Math.round((infoDuration * timestampScale) / 1_000_000);
-        if (Number.isFinite(ms) && ms > 0) return ms;
-      }
     } else if (child.id === EBML_ID_SEEK_HEAD && child.size !== null) {
       const found = await parseEbmlSeekHead(fh, child, segment.dataOffset, deadline);
       seekPositions = { ...found, ...seekPositions };
     } else if (child.id === EBML_ID_CUES && child.size !== null) {
       cuesMaxTime = await parseEbmlCuesMaxTime(fh, child, deadline);
     } else if (child.id === EBML_ID_CLUSTER) {
+      if (child.size === null ? child.dataOffset < fileSize : child.size > 0) {
+        sawCluster = true;
+      }
       clusters.push(child);
       if (child.size === null) break;
+      // 已经读取到有效 Info 时长且确认存在非空 Cluster 后即可停止遍历后续 Cluster。
+      if (infoDuration !== null && sawCluster) break;
     }
     if (child.size === null || child.end <= offset) break;
     offset = child.end;
@@ -700,11 +755,24 @@ async function parseWebmDurationMs(fh, fileSize, deadline) {
       const info = await parseEbmlInfo(fh, infoEl, deadline);
       timestampScale = info.timestampScale;
       infoDuration = info.duration;
-      if (infoDuration !== null) {
-        const ms = Math.round((infoDuration * timestampScale) / 1_000_000);
-        if (Number.isFinite(ms) && ms > 0) return ms;
-      }
     }
+  }
+
+  if (!sawCluster && seekPositions[EBML_ID_CLUSTER] && seekPositions[EBML_ID_CLUSTER] < segment.end) {
+    const clusterEl = await readEbmlHeader(fh, seekPositions[EBML_ID_CLUSTER], segment.end, deadline);
+    if (clusterEl && clusterEl.id === EBML_ID_CLUSTER &&
+        (clusterEl.size === null ? clusterEl.dataOffset < fileSize : clusterEl.size > 0)) {
+      sawCluster = true;
+    }
+  }
+
+  if (!sawCluster) {
+    throw new Error('WebM/MKV 缺少有效媒体数据（未找到非空 Cluster，文件可能损坏或未写完）');
+  }
+
+  if (infoDuration !== null) {
+    const ms = Math.round((infoDuration * timestampScale) / 1_000_000);
+    if (Number.isFinite(ms) && ms > 0) return ms;
   }
 
   if (cuesMaxTime === null && seekPositions[EBML_ID_CUES] && seekPositions[EBML_ID_CUES] < segment.end) {
@@ -814,8 +882,12 @@ async function parseAviDurationMs(fh, fileSize, deadline) {
     throw new Error('不是有效的 AVI 容器');
   }
   const riffDeclaredEnd = 8 + riff.readUInt32LE(4);
+  if (riffDeclaredEnd > fileSize) {
+    throw new Error('AVI 容器被截断（RIFF 声明长度超出文件大小，文件可能损坏或未写完）');
+  }
   const scanEnd = Math.min(fileSize, riffDeclaredEnd > 12 ? riffDeclaredEnd : fileSize);
   const result = { avih: null, videoStrh: null, audioStrh: null, dmlhTotalFrames: 0 };
+  let sawMovi = false;
 
   let offset = 12;
   let count = 0;
@@ -825,17 +897,25 @@ async function parseAviDurationMs(fh, fileSize, deadline) {
     const chunkId = hdr.toString('ascii', 0, 4);
     const size = hdr.readUInt32LE(4);
     const dataOffset = offset + 8;
-    const chunkEnd = Math.min(scanEnd, dataOffset + size);
+    if (dataOffset + size > scanEnd) {
+      throw new Error(`AVI 容器被截断（${chunkId} 块超出文件大小，文件可能损坏或未写完）`);
+    }
+    const chunkEnd = dataOffset + size;
     const paddedNext = dataOffset + size + (size & 1);
     if (chunkId === 'LIST' && chunkEnd - dataOffset >= 4) {
       const listType = (await readExact(fh, dataOffset, 4, deadline)).toString('ascii', 0, 4);
       if (listType === 'hdrl') {
         await parseAviHdrl(fh, dataOffset + 4, chunkEnd, deadline, result);
-        break;
+      } else if (listType === 'movi' && size > 4) {
+        sawMovi = true;
       }
     }
     if (paddedNext <= offset) break;
     offset = paddedNext;
+  }
+
+  if (!sawMovi) {
+    throw new Error('AVI 缺少有效媒体数据（movi 块缺失或为空，文件可能损坏或未写完）');
   }
 
   if (result.videoStrh && result.videoStrh.rate > 0 && result.videoStrh.scale > 0) {
@@ -997,7 +1077,7 @@ function sleepUnref(ms) {
 }
 
 let cacheLoaded = false;
-let cacheData = { version: 1, entries: {} };
+let cacheData = { version: CACHE_VERSION, entries: {} };
 let cacheDirty = false;
 let persistTimer = null;
 let persistPromise = Promise.resolve();
@@ -1005,14 +1085,16 @@ let persistWriteCount = 0;
 
 // 仅在内存中记录临时“正在复制/稳定中”标记，不写入磁盘。
 const stabilizingKeys = new Set();
+const stabilizingMetaMap = new Map(); // cacheKey -> { accountName, videoFolder, identity, version, accountGen }
 
 // 共享识别队列（全程序最多默认 2 并发，按账号轮询防止单账号饿死其他账号）。
 const queuesByAccount = new Map();
 const accountQueueOrder = [];
 let roundRobinCursor = 0;
 const queuedTaskMap = new Map(); // cacheKey -> { task, identity }
-const inFlightMap = new Map();   // cacheKey -> { identity, version }
+const inFlightMap = new Map();   // cacheKey -> { accountName, videoFolder, identity, version, accountGen }
 const keyVersionMap = new Map(); // cacheKey -> number
+const accountGenerationMap = new Map(); // accountName -> number
 const completionWaiters = new Set();
 let activeWorkers = 0;
 let peakWorkers = 0;
@@ -1024,6 +1106,38 @@ function nextVersion(cacheKey) {
   const v = (keyVersionMap.get(cacheKey) || 0) + 1;
   keyVersionMap.set(cacheKey, v);
   return v;
+}
+
+function getAccountGeneration(accountName) {
+  return accountGenerationMap.get(accountName) || 0;
+}
+
+function bumpAccountGeneration(accountName) {
+  const g = getAccountGeneration(accountName) + 1;
+  accountGenerationMap.set(accountName, g);
+  return g;
+}
+
+function isStaleTask(task) {
+  return keyVersionMap.get(task.cacheKey) !== task.version ||
+    getAccountGeneration(task.accountName) !== task.accountGen;
+}
+
+function clearStabilizing(cacheKey) {
+  stabilizingKeys.delete(cacheKey);
+  stabilizingMetaMap.delete(cacheKey);
+}
+
+function markStabilizing(task) {
+  if (isStaleTask(task)) return;
+  stabilizingKeys.add(task.cacheKey);
+  stabilizingMetaMap.set(task.cacheKey, {
+    accountName: task.accountName,
+    videoFolder: task.videoFolder,
+    identity: task.identity,
+    version: task.version,
+    accountGen: task.accountGen,
+  });
 }
 
 function isValidCacheEntry(entry) {
@@ -1045,7 +1159,7 @@ function loadCacheSync(log = null) {
   cacheLoaded = true;
   lastLoadWarning = null;
   if (!existsSync(CACHE_PATH)) {
-    cacheData = { version: 1, entries: {} };
+    cacheData = { version: CACHE_VERSION, entries: {} };
     return cacheData;
   }
   try {
@@ -1054,16 +1168,25 @@ function loadCacheSync(log = null) {
         !raw.entries || typeof raw.entries !== 'object' || Array.isArray(raw.entries)) {
       throw new Error('缓存根结构无效');
     }
+    if (raw.version !== CACHE_VERSION) {
+      // 解析器规则升级（例如修复分片 MP4 与 mdat 完整性校验）后丢弃旧版本缓存，自动重识别。
+      lastLoadWarning = `视频时长缓存版本已升级（${raw.version ?? '旧版'} → ${CACHE_VERSION}），已安全重建缓存`;
+      if (log) log.info?.(lastLoadWarning);
+      cacheData = { version: CACHE_VERSION, entries: {} };
+      cacheDirty = true;
+      schedulePersist();
+      return cacheData;
+    }
     const clean = {};
     for (const [key, entry] of Object.entries(raw.entries)) {
       if (isValidCacheEntry(entry)) clean[key] = entry;
     }
-    cacheData = { version: 1, entries: clean };
+    cacheData = { version: CACHE_VERSION, entries: clean };
   } catch (err) {
     lastLoadWarning = `视频时长缓存文件已损坏，已安全重置并自动重建（不影响账号发布历史）：${err.message}`;
     if (log) log.warn(lastLoadWarning);
     else console.warn(lastLoadWarning);
-    cacheData = { version: 1, entries: {} };
+    cacheData = { version: CACHE_VERSION, entries: {} };
     cacheDirty = false;
   }
   return cacheData;
@@ -1080,7 +1203,8 @@ async function retryFileBusyAsync(operation) {
 }
 
 async function writeCacheFileAtomic(snapshotJson) {
-  if (!existsSync(path.dirname(CACHE_DIR))) return;
+  // 检查项目根目录是否存在，避免延迟落盘重新创建已被测试清理的临时目录，同时允许首次创建 state/cache。
+  if (!existsSync(path.dirname(path.dirname(CACHE_DIR)))) return;
   try {
     await fsp.mkdir(CACHE_DIR, { recursive: true });
   } catch (err) {
@@ -1189,9 +1313,28 @@ export function pruneAccountDurationCache(accountName, videoFolder, activeItems 
     const entryId = itemIdentity(entry);
     if (!sameFolder || !expectedId || expectedId !== entryId) {
       delete data.entries[key];
-      stabilizingKeys.delete(key);
+      clearStabilizing(key);
       nextVersion(key);
       pruned += 1;
+    }
+  }
+  // 同时作废已不在活跃队列或根目录/身份已变的在途与稳定等待任务。
+  for (const [key, meta] of inFlightMap) {
+    if (meta.accountName !== accountName) continue;
+    const sameFolder = normalizeFolderKey(meta.videoFolder) === folderKey;
+    const expectedId = activeByKey.get(key);
+    if (!sameFolder || !expectedId || expectedId !== meta.identity) {
+      nextVersion(key);
+      clearStabilizing(key);
+    }
+  }
+  for (const [key, meta] of stabilizingMetaMap) {
+    if (meta.accountName !== accountName) continue;
+    const sameFolder = normalizeFolderKey(meta.videoFolder) === folderKey;
+    const expectedId = activeByKey.get(key);
+    if (!sameFolder || !expectedId || expectedId !== meta.identity) {
+      nextVersion(key);
+      clearStabilizing(key);
     }
   }
   // 同时清理已不在活跃队列里的排队任务。
@@ -1202,8 +1345,10 @@ export function pruneAccountDurationCache(accountName, videoFolder, activeItems 
       const expectedId = activeByKey.get(task.cacheKey);
       if (normalizeFolderKey(task.videoFolder) === folderKey && expectedId && expectedId === task.identity) {
         kept.push(task);
-      } else if (queuedTaskMap.get(task.cacheKey)?.task === task) {
-        queuedTaskMap.delete(task.cacheKey);
+      } else {
+        nextVersion(task.cacheKey);
+        clearStabilizing(task.cacheKey);
+        if (queuedTaskMap.get(task.cacheKey)?.task === task) queuedTaskMap.delete(task.cacheKey);
       }
     }
     if (kept.length) queuesByAccount.set(accountName, kept);
@@ -1222,18 +1367,34 @@ export function pruneAccountDurationCache(accountName, videoFolder, activeItems 
 
 export function removeAccountDurationCache(accountName) {
   const data = loadCacheSync();
+  // 递增账号代数，立即作废所有在途、稳定等待及排队中的旧任务（无论成功或失败都不得写回）。
+  bumpAccountGeneration(accountName);
   let removed = 0;
   for (const [key, entry] of Object.entries(data.entries)) {
     if (entry.accountName === accountName) {
       delete data.entries[key];
-      stabilizingKeys.delete(key);
+      clearStabilizing(key);
       nextVersion(key);
       removed += 1;
+    }
+  }
+  for (const [key, meta] of inFlightMap) {
+    if (meta.accountName === accountName) {
+      nextVersion(key);
+      clearStabilizing(key);
+    }
+  }
+  for (const [key, meta] of stabilizingMetaMap) {
+    if (meta.accountName === accountName) {
+      nextVersion(key);
+      clearStabilizing(key);
     }
   }
   const accountQueue = queuesByAccount.get(accountName);
   if (accountQueue) {
     for (const task of accountQueue) {
+      nextVersion(task.cacheKey);
+      clearStabilizing(task.cacheKey);
       if (queuedTaskMap.get(task.cacheKey)?.task === task) queuedTaskMap.delete(task.cacheKey);
     }
     queuesByAccount.delete(accountName);
@@ -1250,6 +1411,8 @@ export function removeAccountDurationCache(accountName) {
 export function renameAccountDurationCache(fromName, toName) {
   if (!fromName || !toName || fromName === toName) return 0;
   const data = loadCacheSync();
+  bumpAccountGeneration(fromName);
+  bumpAccountGeneration(toName);
   let renamed = 0;
   const entriesToMove = [];
   for (const [key, entry] of Object.entries(data.entries)) {
@@ -1257,10 +1420,34 @@ export function renameAccountDurationCache(fromName, toName) {
   }
   for (const [oldKey, entry] of entriesToMove) {
     delete data.entries[oldKey];
+    clearStabilizing(oldKey);
     nextVersion(oldKey);
     const newKey = makeCacheKey(toName, entry.videoFolder, entry.relativePath);
     data.entries[newKey] = { ...entry, accountName: toName };
     renamed += 1;
+  }
+  for (const [key, meta] of inFlightMap) {
+    if (meta.accountName === fromName) {
+      nextVersion(key);
+      clearStabilizing(key);
+    }
+  }
+  for (const [key, meta] of stabilizingMetaMap) {
+    if (meta.accountName === fromName) {
+      nextVersion(key);
+      clearStabilizing(key);
+    }
+  }
+  const accountQueue = queuesByAccount.get(fromName);
+  if (accountQueue) {
+    for (const task of accountQueue) {
+      nextVersion(task.cacheKey);
+      clearStabilizing(task.cacheKey);
+      if (queuedTaskMap.get(task.cacheKey)?.task === task) queuedTaskMap.delete(task.cacheKey);
+    }
+    queuesByAccount.delete(fromName);
+    const idx = accountQueueOrder.indexOf(fromName);
+    if (idx >= 0) accountQueueOrder.splice(idx, 1);
   }
   if (renamed > 0) {
     cacheDirty = true;
@@ -1273,8 +1460,22 @@ export function removeItemDurationCache(account, item) {
   if (!account?.name || !account?.videoFolder || !item?.relativePath) return false;
   const data = loadCacheSync();
   const key = makeCacheKey(account.name, account.videoFolder, item.relativePath);
-  stabilizingKeys.delete(key);
+  clearStabilizing(key);
   nextVersion(key);
+  const existingQueued = queuedTaskMap.get(key);
+  if (existingQueued) {
+    const list = queuesByAccount.get(existingQueued.task.accountName);
+    if (list) {
+      const idx = list.indexOf(existingQueued.task);
+      if (idx >= 0) list.splice(idx, 1);
+      if (!list.length) {
+        queuesByAccount.delete(existingQueued.task.accountName);
+        const oIdx = accountQueueOrder.indexOf(existingQueued.task.accountName);
+        if (oIdx >= 0) accountQueueOrder.splice(oIdx, 1);
+      }
+    }
+    queuedTaskMap.delete(key);
+  }
   if (Object.hasOwn(data.entries, key)) {
     delete data.entries[key];
     cacheDirty = true;
@@ -1306,8 +1507,9 @@ function enqueueTask(task) {
   const existingInFlight = inFlightMap.get(task.cacheKey);
   if (existingInFlight && existingInFlight.identity === task.identity) return false;
 
-  // 只有真正入队或替换旧版本时才递增版本号，绝不能让被去重的重复调用作废在途任务。
+  // 只有真正入队或替换旧版本时才递增版本号并记录当前账号代数，绝不能让被去重的重复调用作废在途任务。
   task.version = nextVersion(task.cacheKey);
+  task.accountGen = getAccountGeneration(task.accountName);
 
   let list = queuesByAccount.get(task.accountName);
   if (!list) {
@@ -1371,14 +1573,14 @@ async function runSingleTask(task) {
   const retryBackoffMs = options.retryBackoffMs || DEFAULT_RETRY_BACKOFF_MS;
   const probeFn = options.probeFn || defaultProbeFn;
 
-  const isStale = () => keyVersionMap.get(cacheKey) !== version;
+  const isStale = () => isStaleTask(task);
 
   let stat1;
   try {
     stat1 = await fsp.stat(fullPath);
   } catch (err) {
     if (err.code === 'ENOENT') {
-      stabilizingKeys.delete(cacheKey);
+      clearStabilizing(cacheKey);
       return;
     }
     if (!isStale()) recordFailure(data, task, err.message, retryBackoffMs, maxRetries);
@@ -1390,36 +1592,36 @@ async function runSingleTask(task) {
   const stat1Mtime = Math.round(stat1.mtimeMs);
   if (stat1.size !== size || stat1Mtime !== mtimeMs) {
     // 文件在扫描后仍被写入或已替换，标记为待识别，等待下次稳定扫描。
-    stabilizingKeys.add(cacheKey);
+    markStabilizing(task);
     return;
   }
 
   const ageMs = Math.abs(wallNow() - stat1.mtimeMs);
   if (ageMs < stabilityWindowMs || (stat1.size === 0 && ageMs < zeroByteGraceMs)) {
-    stabilizingKeys.add(cacheKey);
+    markStabilizing(task);
     await sleepUnref(stabilityDelayMs);
     if (isStale()) return;
     let stat2;
     try {
       stat2 = await fsp.stat(fullPath);
     } catch {
-      stabilizingKeys.delete(cacheKey);
+      clearStabilizing(cacheKey);
       return;
     }
     if (isStale()) return;
     const stat2Mtime = Math.round(stat2.mtimeMs);
     if (stat2.size !== stat1.size || stat2Mtime !== stat1Mtime) {
       // 文件大小或修改时间仍在变化：还在复制中，不能误判为 0 秒短视频或识别失败。
-      stabilizingKeys.add(cacheKey);
+      markStabilizing(task);
       return;
     }
     if (stat2.size === 0 && Math.abs(wallNow() - stat2.mtimeMs) < zeroByteGraceMs) {
-      stabilizingKeys.add(cacheKey);
+      markStabilizing(task);
       return;
     }
   }
 
-  stabilizingKeys.delete(cacheKey);
+  clearStabilizing(cacheKey);
   if (isStale()) return;
 
   let durationMs;
@@ -1432,13 +1634,14 @@ async function runSingleTask(task) {
     try {
       const checkStat = await fsp.stat(fullPath);
       if (checkStat.size !== size || Math.round(checkStat.mtimeMs) !== mtimeMs) {
-        stabilizingKeys.add(cacheKey);
+        markStabilizing(task);
         return;
       }
     } catch {
-      stabilizingKeys.delete(cacheKey);
+      clearStabilizing(cacheKey);
       return;
     }
+    if (isStale()) return;
     recordFailure(data, task, err.message, retryBackoffMs, maxRetries);
     options.log?.warn?.(`视频时长识别失败（不影响账号其他视频）: ${relativePath} - ${err.message}`);
     return;
@@ -1450,11 +1653,11 @@ async function runSingleTask(task) {
   try {
     const stat3 = await fsp.stat(fullPath);
     if (stat3.size !== size || Math.round(stat3.mtimeMs) !== mtimeMs) {
-      stabilizingKeys.add(cacheKey);
+      markStabilizing(task);
       return;
     }
   } catch {
-    stabilizingKeys.delete(cacheKey);
+    clearStabilizing(cacheKey);
     return;
   }
 
@@ -1478,6 +1681,7 @@ async function runSingleTask(task) {
 }
 
 function recordFailure(data, task, message, retryBackoffMs, maxRetries) {
+  if (isStaleTask(task)) return;
   const prev = data.entries[task.cacheKey];
   const sameFile = prev && prev.size === task.size && prev.mtimeMs === task.mtimeMs;
   const failCount = (sameFile ? prev.failCount || 0 : 0) + 1;
@@ -1508,7 +1712,13 @@ function pumpQueue(maxConcurrency) {
     if (!task) break;
     activeWorkers += 1;
     if (activeWorkers > peakWorkers) peakWorkers = activeWorkers;
-    inFlightMap.set(task.cacheKey, { identity: task.identity, version: task.version });
+    inFlightMap.set(task.cacheKey, {
+      accountName: task.accountName,
+      videoFolder: task.videoFolder,
+      identity: task.identity,
+      version: task.version,
+      accountGen: task.accountGen,
+    });
     Promise.resolve()
       .then(() => runSingleTask(task))
       .catch(() => {})
@@ -1610,16 +1820,18 @@ export function resetDurationCacheForTests({ deleteFile = false } = {}) {
     persistTimer = null;
   }
   cacheLoaded = false;
-  cacheData = { version: 1, entries: {} };
+  cacheData = { version: CACHE_VERSION, entries: {} };
   cacheDirty = false;
   lastLoadWarning = null;
   stabilizingKeys.clear();
+  stabilizingMetaMap.clear();
   queuesByAccount.clear();
   accountQueueOrder.length = 0;
   roundRobinCursor = 0;
   queuedTaskMap.clear();
   inFlightMap.clear();
   keyVersionMap.clear();
+  accountGenerationMap.clear();
   activeWorkers = 0;
   peakWorkers = 0;
   totalProbesStarted = 0;

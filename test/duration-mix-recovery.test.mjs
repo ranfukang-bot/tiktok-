@@ -324,9 +324,11 @@ test('损坏状态只隔离该账号；损坏缓存安全重建且不清空发�
   await f.runTick(f.makeRuntime(async ({ beforePublishClick }) => { await beforePublishClick(); return { published: true }; }));
   assert.equal(f.state().publishedShortToday, 1);
 
-  // 写入损坏状态给 badAcc，并写入损坏 JSON 到 video-durations.json
+  // 写入损坏状态给 badAcc，并写入损坏 JSON 到独立缓存文件 state/cache/video-durations.json
   fs.writeFileSync(path.join(f.root, 'state', `${f.store.slug(badAcc.name)}.json`), '{broken');
-  fs.writeFileSync(path.join(f.root, 'state', 'video-durations.json'), '{not-json');
+  const cacheDir = path.join(f.root, 'state', 'cache');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  fs.writeFileSync(path.join(cacheDir, 'video-durations.json'), '{not-json');
   f.vd.resetDurationCacheForTests({ deleteFile: false });
 
   const status = f.controller.getStatus();
@@ -366,4 +368,139 @@ test('损坏状态只隔离该账号；损坏缓存安全重建且不清空发�
   recordConfirmedQuota(s, 'Asia/Manila', MANILA_NOON, 'p2', 'long');
   recordConfirmedQuota(s, 'Asia/Manila', MANILA_NOON, 'p3', 'unknown');
   assert.equal(s.publishedShortToday + s.publishedLongToday + s.publishedUnknownToday, s.publishedToday);
+});
+
+test('历史重名账号 video-durations 与时长缓存物理隔离，探测/重启/保存均不覆盖旧状态', async (t) => {
+  const f = await recoveryFixture(t);
+  const legacyName = 'video-durations';
+  const legacyAccount = { name: legacyName, browser: 'fake', videoFolder: f.videos, problemFolder: f.problemFolder };
+  fs.writeFileSync(path.join(f.root, 'config', 'accounts.json'), JSON.stringify([f.account, legacyAccount]));
+
+  const legacyState = {
+    publishedToday: 3,
+    publishDayKey: currentDayKey('Asia/Manila', MANILA_NOON),
+    paused: true,
+    pauseCode: 'uncertain_publish',
+    pendingIndex: 0,
+    pendingSince: MANILA_NOON,
+    doneIndex: -1,
+    items: [{ filename: '42.mp4', relativePath: '42.mp4', productId: '42', size: 100, mtimeMs: 100 }],
+  };
+  f.store.setState(legacyName, legacyState);
+  const accountStatePath = path.join(f.root, 'state', 'video-durations.json');
+  const rawBefore = fs.readFileSync(accountStatePath);
+
+  // 另一账号探测视频并刷新缓存
+  await f.addVideo('other.mp4', 'short-10s.mp4');
+  await f.syncAndProbe();
+
+  // 验证账号文件未被碰过、缓存落在 state/cache/video-durations.json
+  assert.equal(fs.existsSync(path.join(f.root, 'state', 'cache', 'video-durations.json')), true);
+  assert.equal(rawBefore.equals(fs.readFileSync(accountStatePath)), true);
+
+  // validateAccountNames 允许历史同名账号继续保存
+  assert.doesNotThrow(() => f.store.validateAccountNames([f.account, legacyAccount]));
+
+  // 模拟重启读取，暂停、待确认、今日额度均完整保留
+  const restarted = await f.load('stateStore.js', '?legacy-restart=1');
+  const readBack = restarted.getState(legacyName);
+  assert.equal(readBack.paused, true);
+  assert.equal(readBack.pauseCode, 'uncertain_publish');
+  assert.equal(readBack.pendingIndex, 0);
+  assert.equal(readBack.publishedToday, 3);
+});
+
+test('上传前同名文件被替换为长视频：放弃提交、重扫重选、不记额度、不移走、不暂停、不删新文件；点击发布后仍保待确认', async (t) => {
+  const f = await recoveryFixture(t, { durationMix: { enabled: true, short: 1, long: 0, allowFallback: false } });
+  await f.addVideo('88.mp4', 'short-10s.mp4');
+  await f.syncAndProbe();
+  const target = path.join(f.videos, '88.mp4');
+  let actualUploads = 0;
+  let clicks = 0;
+  const rt = {
+    adapters: new Map([['fake', { async startProfile() { return { wsEndpoint: 'fixture' }; }, async stopProfile() {} }]]),
+    connectBrowser: async () => ({ contexts: () => [{ pages: () => [{ url: () => '/tiktokstudio/upload' }] }], async close() {} }),
+    waitBetweenVideos: async () => {},
+    uploadCycle: async (ctx) => {
+      // 在真正上传前把 10s 短视频替换成 30s 长视频
+      fs.copyFileSync(path.join(fixturesDir, 'long-30s-moov-end.mp4'), target);
+      fs.utimesSync(target, 1700000005, 1700000005);
+      await ctx.beforeUpload();
+      actualUploads += 1;
+      await ctx.beforePublishClick();
+      clicks += 1;
+      return { published: true };
+    },
+  };
+  await f.orch.tick(f.cfg.loadSettings(), [f.account], rt.adapters, rt);
+  assert.equal(actualUploads, 0);
+  assert.equal(clicks, 0);
+  assert.equal(f.state().publishedToday, 0);
+  assert.equal(f.state().publishedShortToday, 0);
+  assert.equal(f.state().paused, false);
+  assert.equal(f.state().consecutiveFailures, 0);
+  assert.equal(fs.existsSync(target), true, '替换后的新文件不能被删除或移走');
+  assert.equal(fs.existsSync(path.join(f.problemFolder, '88.mp4')), false);
+
+  // 点击发布后若文件变动或出错，仍必须走 uncertain_publish 待确认保护，不能重传或删除替换后的文件
+  await f.addVideo('99.mp4', 'short-10s.mp4');
+  await f.syncAndProbe();
+  const rtAfterClick = {
+    ...rt,
+    uploadCycle: async (ctx) => {
+      await ctx.beforeUpload();
+      await ctx.beforePublishClick();
+      fs.copyFileSync(path.join(fixturesDir, 'long-30s-moov-end.mp4'), path.join(f.videos, '99.mp4'));
+      throw new Error('网络中断');
+    },
+  };
+  await f.orch.tick(f.cfg.loadSettings(), [f.account], rtAfterClick.adapters, rtAfterClick);
+  assert.equal(f.state().pauseCode, 'uncertain_publish');
+  assert.equal(f.state().pendingDurationType, 'short');
+  assert.equal(fs.existsSync(path.join(f.videos, '99.mp4')), true);
+});
+
+test('旧版当日未分类差额在写盘时补齐 unknown 并持久化延期标记，重启不重复补，次日清零', async (t) => {
+  const f = await recoveryFixture(t, { durationMix: { enabled: true, short: 1, long: 1, allowFallback: false } });
+  await f.addVideo('11.mp4', 'short-10s.mp4');
+  await f.addVideo('12.mp4', 'short-15s.mp4');
+  await f.syncAndProbe();
+
+  const dayKey = currentDayKey('Asia/Manila', MANILA_NOON);
+  f.store.setState(f.account.name, {
+    items: f.state().items,
+    doneIndex: -1,
+    publishedToday: 2,
+    publishDayKey: dayKey,
+    publishedProductIdsToday: ['22', '33'],
+  });
+
+  // 确认第 1 条短视频 -> 磁盘总数 3，short=1, long=0, unknown=2, legacyUnclassifiedToday=2
+  await f.runTick(f.makeRuntime(async ({ beforePublishClick }) => { await beforePublishClick(); return { published: true }; }));
+  const after1 = f.state();
+  assert.equal(after1.publishedToday, 3);
+  assert.equal(after1.publishedShortToday, 1);
+  assert.equal(after1.publishedLongToday, 0);
+  assert.equal(after1.publishedUnknownToday, 2);
+  assert.equal(after1.legacyUnclassifiedToday, 2);
+  const api1 = f.controller.getStatus().accounts[0];
+  assert.deepEqual(api1.durationPublishedToday, { short: 1, long: 0, unknown: 2 });
+  assert.equal(api1.durationMix.legacyDeferred, true);
+
+  // 重启后再确认 1 条短视频 -> legacyUnclassifiedToday 仍为 2，不重复补记
+  const restartedStore = await f.load('stateStore.js', '?ledger-restart=1');
+  const nextTick = f.makeRuntime(async ({ beforePublishClick }) => { await beforePublishClick(); return { published: true }; });
+  await f.runTick(nextTick);
+  const after2 = restartedStore.getState(f.account.name);
+  assert.equal(after2.publishedToday, 4);
+  assert.equal(after2.publishedShortToday, 2);
+  assert.equal(after2.publishedUnknownToday, 2);
+  assert.equal(after2.legacyUnclassifiedToday, 2);
+
+  // 次日清零
+  f.at(MANILA_NOON + DAY_MS);
+  const nextDayState = f.state();
+  assert.equal(rolloverIfNewDay(nextDayState, 'Asia/Manila', MANILA_NOON + DAY_MS), true);
+  assert.equal(nextDayState.publishedUnknownToday, 0);
+  assert.equal(nextDayState.legacyUnclassifiedToday, 0);
 });

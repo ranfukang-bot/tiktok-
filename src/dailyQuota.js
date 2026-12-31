@@ -15,6 +15,19 @@ export function currentDayKey(timezone, nowMs = Date.now()) {
   }).format(new Date(nowMs));
 }
 
+// 兼容旧版当日已有发布总数但无分类字段的状态：写盘时补齐未知数并持久化延期标记，避免磁盘与 API 不一致。
+export function reconcileLegacyPublishedCounts(state) {
+  const publishedToday = Math.max(0, Number(state.publishedToday) || 0);
+  const short = Math.max(0, Number(state.publishedShortToday) || 0);
+  const long = Math.max(0, Number(state.publishedLongToday) || 0);
+  const unknown = Math.max(0, Number(state.publishedUnknownToday) || 0);
+  const gap = Math.max(0, publishedToday - (short + long + unknown));
+  if (gap <= 0) return false;
+  state.publishedUnknownToday = unknown + gap;
+  state.legacyUnclassifiedToday = Math.max(0, Number(state.legacyUnclassifiedToday) || 0) + gap;
+  return true;
+}
+
 // 自动确认与人工确认共用记账规则：按点击发布的日期，而不是收到确认的日期。
 // 只维护今天的额度；昨天的发布不扣今天额度，也不覆盖今天已有的计数。
 export function recordConfirmedQuota(state, timezone, nowMs = Date.now(), productId = '', durationType = null) {
@@ -29,11 +42,14 @@ export function recordConfirmedQuota(state, timezone, nowMs = Date.now(), produc
     state.publishedShortToday = 0;
     state.publishedLongToday = 0;
     state.publishedUnknownToday = 0;
+    state.legacyUnclassifiedToday = 0;
     state.slotsUsedToday = [];
     state.publishedProductIdsToday = [];
   }
   // 极老记录连日期也没有时，保守地占今天一条额度，避免突破上限。
   if (publishedDay !== dayKey) return false;
+  // 先把旧版当日未分类差额补齐到 publishedUnknownToday 与 legacyUnclassifiedToday，确保不重复补记且磁盘总和一致。
+  reconcileLegacyPublishedCounts(state);
   state.publishedToday = (state.publishedToday || 0) + 1;
   const resolvedType = (durationType === 'short' || durationType === 'long')
     ? durationType
@@ -64,6 +80,7 @@ export function rolloverIfNewDay(state, timezone, nowMs = Date.now()) {
   state.publishedShortToday = 0;
   state.publishedLongToday = 0;
   state.publishedUnknownToday = 0;
+  state.legacyUnclassifiedToday = 0;
   state.slotsUsedToday = [];
   state.publishedProductIdsToday = [];
   return true;

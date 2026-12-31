@@ -434,3 +434,70 @@ test('无合格视频不打开浏览器；删除/替换/重命名/改根目录�
   fs.unlinkSync(path.join(videos1, '300.mp4'));
   vd.pruneAccountDurationCache(account.name, videos1, []);
 });
+
+test('跨截止时间同窗口补发保留原节点机会，避免提前占用下午唯一长视频的商品ID', async (t) => {
+  const f = await apiFixture(t, {
+    dailyPublishLimit: 4,
+    shortVideoMaxSeconds: 15.5,
+    durationMix: { enabled: true, short: 1, long: 1, allowFallback: false },
+    postingSlots: { enabled: true, slots: [{ start: '12:00', end: '12:01' }, { start: '16:30', end: '16:31' }] },
+    deleteAfterPublish: false,
+  });
+  const videos = path.join(f.root, 'slot-videos');
+  const bad = path.join(f.root, 'slot-bad');
+  fs.mkdirSync(path.join(videos, 'alt'), { recursive: true });
+  const copy = (rel, sample) => {
+    const dest = path.join(videos, rel);
+    fs.copyFileSync(path.join(fixturesDir, sample), dest);
+    fs.utimesSync(dest, 1700000000, 1700000000);
+  };
+  copy('100.mp4', 'short-10s.mp4');
+  copy('200.mp4', 'short-10s.mp4');
+  copy('300.mp4', 'short-10s.mp4');
+  copy('alt/200.mp4', 'long-30s-moov-end.mp4');
+
+  const account = { name: '跨节点稀缺号', browser: 'fake', videoFolder: videos, problemFolder: bad };
+  fs.writeFileSync(path.join(f.root, 'config', 'accounts.json'), JSON.stringify([account]));
+  const vd = await f.load('videoDuration.js');
+  const orch = await f.load('orchestrator.js');
+  const store = await f.load('stateStore.js');
+  const cfg = await f.load('config.js');
+  const liveSettings = cfg.loadSettings();
+
+  let clock = Date.UTC(2026, 9, 15, 4, 0, 15); // Manila 12:00:15
+  t.mock.method(Date, 'now', () => clock);
+
+  await orch.syncAccountFolder(account, liveSettings, { info() {}, warn() {}, error() {} });
+  await vd.waitForProbeQueueIdle();
+  await vd.flushDurationCache();
+
+  const clicked = [];
+  const runtime = {
+    adapters: new Map([['fake', { async startProfile() { return { wsEndpoint: 'fixture' }; }, async stopProfile() {} }]]),
+    connectBrowser: async () => ({ contexts: () => [{ pages: () => [{ url: () => '/tiktokstudio/upload' }] }], async close() {} }),
+    waitBetweenVideos: async () => {},
+    uploadCycle: async (ctx) => {
+      await ctx.beforeUpload();
+      if (ctx.item.productId === '100') {
+        clock = Date.UTC(2026, 9, 15, 4, 2, 15); // 12:02:15 已过 12:00-12:01 节点截止时间
+        throw new Error('商品没库存：0');
+      }
+      await ctx.beforePublishClick();
+      clicked.push(ctx.item.relativePath);
+      return { published: true };
+    },
+  };
+
+  await orch.tick(liveSettings, [account], runtime.adapters, runtime);
+  assert.deepEqual(clicked, ['300.mp4'], '补发时应保留 200 给下午唯一长视频');
+  assert.deepEqual(store.getState(account.name).slotsUsedToday, ['12:00']);
+
+  clock = Date.UTC(2026, 9, 15, 8, 30, 15); // Manila 16:30:15
+  await orch.tick(liveSettings, [account], runtime.adapters, runtime);
+  assert.deepEqual(clicked, ['300.mp4', 'alt/200.mp4']);
+  const finalState = store.getState(account.name);
+  assert.equal(finalState.publishedShortToday, 1);
+  assert.equal(finalState.publishedLongToday, 1);
+  assert.equal(finalState.publishedToday, 2);
+  assert.deepEqual(finalState.slotsUsedToday, ['12:00', '16:30']);
+});
