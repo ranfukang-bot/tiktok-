@@ -14,6 +14,17 @@ import { createLogger } from './logger.js';
 import { isDeepStrictEqual } from 'node:util';
 import { getState as readState, hasStateFile, setState, pause, clearFailures, videoSnapshot } from './stateStore.js';
 import { scanDirectory, syncFilesIntoQueue, deletePublishedFile } from './folderScanner.js';
+import {
+  refreshVideoDurations,
+  getDurationInfo,
+  removeItemDurationCache,
+  classifyVideoDuration,
+} from './videoDuration.js';
+import {
+  selectNextPublishableVideo,
+  resolveShortVideoMaxSeconds,
+  validateAccountDurationMix,
+} from './durationMix.js';
 import { runOneUploadCycle } from './browser/tiktokStudio.js';
 import { classifyError, retryDelayMs, maxRetries, productIssueReason } from './errorPolicy.js';
 import { moveProductVideos, flushMovedVideoCsv, validateProblemFolder, productMoveBreaker, PRODUCT_ISSUE_LABELS } from './problemVideos.js';
@@ -31,7 +42,6 @@ import {
   slotTargetsForDay,
   assertSlotCanStartUpload,
   recordConfirmedQuota,
-  nextPublishableIndex,
   assertProductCanPublish,
 } from './dailyQuota.js';
 
@@ -156,6 +166,12 @@ export async function syncAccountFolder(account, settings, log, { quiet = false 
       !hasStateFile(account.name) || !isDeepStrictEqual(items, state.items)) {
     setState(account.name, state);
   }
+  // 异步刷新时长缓存（全程序共享并发队列，不阻塞扫描与发布，也不写账号状态文件）
+  refreshVideoDurations(account, state.items, settings, {
+    log,
+    doneIndex: state.doneIndex,
+    pendingIndex: state.pendingIndex,
+  });
   if (result.added || result.removed) {
     log.info(`文件夹同步：新增 ${result.added} 个，移除 ${result.removed} 个，队列共 ${result.total} 个`);
     if (result.resumed) log.info('▶️ 已移除缺失文件的旧记录，自动发布已恢复');
@@ -242,10 +258,40 @@ async function moveBeforePublish(account, settings, attempt, err, log, accounts,
   }
 }
 
-function eligibleVideo(state, settings, account, timezone) {
+function remainingSlotsForAccount(state, settings, account, timezone, nowMs = Date.now()) {
+  const plan = resolvePostingPlan(settings);
+  if (plan.mode !== 'slots') return Infinity;
+  const dayKey = currentDayKey(timezone, nowMs);
+  const usedKeys = state.publishDayKey === dayKey ? state.slotsUsedToday || [] : [];
+  return evaluateSlots({
+    nowMs,
+    timezone,
+    dayKey,
+    slots: plan.slots,
+    accountName: account.name,
+    usedKeys,
+  }).remainingSlots;
+}
+
+function evaluateAccountSelection(state, settings, account, timezone, nowMs = Date.now(), { remainingSlotsToday } = {}) {
+  validateAccountDurationMix(settings, account);
+  const slotsLeft = remainingSlotsToday !== undefined
+    ? remainingSlotsToday
+    : remainingSlotsForAccount(state, settings, account, timezone, nowMs);
+  return selectNextPublishableVideo({
+    state,
+    settings,
+    account,
+    timezone,
+    nowMs,
+    durationLookup: (item) => getDurationInfo(account, item),
+    remainingSlotsToday: slotsLeft,
+  });
+}
+
+function eligibleSelection(state, settings, account, timezone) {
   if (rolloverIfNewDay(state, timezone)) setState(account.name, state);
-  if (!hasQuotaRemaining(state, resolveDailyLimit(settings, account))) return -1;
-  return nextPublishableIndex(state, timezone);
+  return evaluateAccountSelection(state, settings, account, timezone, Date.now());
 }
 
 async function processAccountOnce(account, settings, adapter, log, slot, accounts, attempt, {
@@ -253,7 +299,7 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
   uploadCycle = runOneUploadCycle, moveOptions, waitBetweenVideos = sleep,
 } = {}, shouldContinue = () => true) {
   const timezone = resolveTimezone(settings, account);
-  if (eligibleVideo(getState(account.name), settings, account, timezone) < 0) return;
+  if (!eligibleSelection(getState(account.name), settings, account, timezone).eligible) return;
 
   const key = profileKey(account);
   if (activeProfiles.has(key) || pendingClosures.has(key)) return;
@@ -277,8 +323,9 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
     while (!moved || shouldContinue()) {
       const state = getState(account.name);
       if (state.paused || Number.isInteger(state.pendingIndex)) break;
-      const eligibleIndex = eligibleVideo(state, settings, account, timezone);
-      if (eligibleIndex < 0) break;
+      const selection = eligibleSelection(state, settings, account, timezone);
+      if (!selection.eligible) break;
+      const eligibleIndex = selection.index;
 
       const nextIdx = state.doneIndex + 1;
       // 提到待发队首，不能把跳过的库存标成已发布。
@@ -289,10 +336,14 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
       setState(account.name, state);
       const item = state.items[nextIdx];
       attempt.item = item;
+      const typeLabel = selection.durationType === 'short' ? '短视频' : selection.durationType === 'long' ? '长视频' : '';
+      if (selection.isFallback && typeLabel) {
+        log.info(`库存不足补发：目标类型无符合条件的视频，改发${typeLabel}: ${item.relativePath}`);
+      }
       if (moved) {
         log.info(`已挪走 ${moved.filename}（${moved.label}），立刻在同一个窗口处理下一条：${item.relativePath}`);
       } else {
-        log.info(`账号到点，开始处理第 ${nextIdx + 1}/${state.items.length} 条: ${item.relativePath}`);
+        log.info(`账号到点，开始处理第 ${nextIdx + 1}/${state.items.length} 条${typeLabel ? `（${typeLabel}）` : ''}: ${item.relativePath}`);
       }
 
       let publishAttempted = false;
@@ -326,6 +377,21 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
             // 记下这一条是为哪个节点发的：万一发布结果不确定，人可能过几个小时才来
             // 确认，那时候得按【当初这个】节点记账，不能占掉确认那一刻的节点。
             s.pendingSlot = slot ? { key: slot.key, dayKey: slot.dayKey, start: slot.start, end: slot.end } : null;
+            // 锁定点击发布当刻的视频时长与分类：优先保留本次选片已确定的分类，仅在未知时补充读取缓存。
+            const durationInfo = getDurationInfo(account, item);
+            const shortMaxSeconds = resolveShortVideoMaxSeconds(settings);
+            const hasSelectionType = selection.durationType === 'short' || selection.durationType === 'long';
+            const hasSelectionMs = typeof selection.durationMs === 'number' && Number.isFinite(selection.durationMs) && selection.durationMs > 0;
+            const lockedDurationMs = hasSelectionMs
+              ? selection.durationMs
+              : (durationInfo.status === 'ok' && Number.isFinite(durationInfo.durationMs) && durationInfo.durationMs > 0
+                ? durationInfo.durationMs
+                : null);
+            const lockedDurationType = hasSelectionType
+              ? selection.durationType
+              : (lockedDurationMs ? classifyVideoDuration(lockedDurationMs, shortMaxSeconds) : 'unknown');
+            s.pendingDurationMs = lockedDurationMs;
+            s.pendingDurationType = lockedDurationType;
             setState(account.name, s);
           },
         });
@@ -338,7 +404,7 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
         moved = outcome;
         const current = getState(account.name);
         if (current.paused || Number.isInteger(current.pendingIndex)) break;
-        if (eligibleVideo(current, settings, account, timezone) < 0) break;
+        if (!eligibleSelection(current, settings, account, timezone).eligible) break;
         if (shouldContinue()) await waitBetweenVideos(randomInterval(10000, 30000));
         continue;
       }
@@ -346,10 +412,12 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
       const latest = getState(account.name);
       if (result.published) {
         latest.doneIndex = nextIdx;
-        // 在清掉 pendingSince 之前按实际发布尝试日期记账，跨午夜确认不扣新一天额度。
-        const countedToday = recordConfirmedQuota(latest, timezone, Date.now(), item.productId);
+        // 在清掉 pendingSince / pendingDurationType 之前按实际发布尝试日期和锁定分类记账，跨午夜确认不扣新一天额度。
+        const countedToday = recordConfirmedQuota(latest, timezone, Date.now(), item.productId, latest.pendingDurationType);
         latest.pendingIndex = null;
         latest.pendingSince = null;
+        latest.pendingDurationMs = null;
+        latest.pendingDurationType = null;
         // 时间节点模式下由节点本身控制什么时候发，不能再叠一个随机间隔：
         // 那个间隔可能一睡就是两三个小时，足以让账号整个错过下一个节点。
         latest.nextTime = slot ? Date.now() : Date.now() + randomInterval(settings.minIntervalMs, settings.maxIntervalMs);
@@ -377,7 +445,8 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
           );
         }
         if (settings.deleteAfterPublish !== false) {
-          await deletePublishedFile(account.videoFolder, item, log);
+          const removed = await deletePublishedFile(account.videoFolder, item, log);
+          if (removed) removeItemDurationCache(account, item);
         }
       } else {
         await pauseAndNotify(account, settings, {
@@ -467,8 +536,7 @@ async function tickAccount(settings, account, adapters, { folderSynced = false, 
 
     const fresh = getState(account.name);
     if (fresh.paused || Number.isInteger(fresh.pendingIndex)) return;
-    const nextIdx = fresh.doneIndex + 1;
-    if (nextIdx >= fresh.items.length) return;
+    if (!evaluateAccountSelection(fresh, settings, account, timezone, Date.now()).eligible) return;
     // nextTime 是【时段模式】那套随机发布间隔，节点模式下不该再看它：
     // 从时段模式升级过来的状态文件里可能留着一个几小时后的 nextTime，
     // 那会把整个 19:30-20:30 节点白白挡掉。失败退避用的是 retryAt，在上面单独判。
@@ -617,8 +685,12 @@ function recordMissedSlots(account, settings, state, log) {
   }
   const plan = resolvePostingPlan(settings);
   if (plan.mode !== 'slots') return changed;
-  const eligible = !state.paused && hasQuotaRemaining(state, resolveDailyLimit(settings, account)) &&
-    nextPublishableIndex(state, timezone) >= 0;
+  let eligible = false;
+  try {
+    eligible = !state.paused && evaluateAccountSelection(state, settings, account, timezone, Date.now()).eligible;
+  } catch {
+    eligible = false;
+  }
   for (const slot of slotTargetsForDay({ dayKey, timezone, slots: plan.slots, accountName: account.name })) {
     const previous = state.slotObservations[slot.key];
     if (previous?.checked) continue;
@@ -695,8 +767,7 @@ async function scanAndDispatch(settings, accounts, { shouldContinue = () => true
       state = getState(account.name);
       if (recordMissedSlots(account, settings, state, log)) setState(account.name, state);
       if (state.paused || state.pendingIndex != null || Date.now() < state.retryAt ||
-          !hasQuotaRemaining(state, resolveDailyLimit(settings, account)) ||
-          nextPublishableIndex(state, timezone) < 0) continue;
+          !evaluateAccountSelection(state, settings, account, timezone, Date.now()).eligible) continue;
       const plan = resolvePostingPlan(settings);
       if (plan.mode === 'slots') {
         const { due } = evaluateSlots({ nowMs: Date.now(), timezone, dayKey: currentDayKey(timezone),

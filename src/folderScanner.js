@@ -96,7 +96,12 @@ export function syncFilesIntoQueue(state, records) {
     const identity = queueIdentity(item);
     const currentRecord = currentByIdentity.get(identity);
     if (!currentRecord) return;
-    retainedItems.push(currentRecord);
+    // 队列同步时保留已有 durationMs 元数据，避免被新扫描对象冲掉。
+    const preserved =
+      currentRecord.durationMs == null && typeof item.durationMs === 'number' && Number.isFinite(item.durationMs) && item.durationMs > 0
+        ? { ...currentRecord, durationMs: item.durationMs }
+        : currentRecord;
+    retainedItems.push(preserved);
     retainedIdentities.add(identity);
     if (oldIndex <= previousDoneIndex) retainedCompletedCount += 1;
   });

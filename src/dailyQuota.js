@@ -17,7 +17,7 @@ export function currentDayKey(timezone, nowMs = Date.now()) {
 
 // 自动确认与人工确认共用记账规则：按点击发布的日期，而不是收到确认的日期。
 // 只维护今天的额度；昨天的发布不扣今天额度，也不覆盖今天已有的计数。
-export function recordConfirmedQuota(state, timezone, nowMs = Date.now(), productId = '') {
+export function recordConfirmedQuota(state, timezone, nowMs = Date.now(), productId = '', durationType = null) {
   const dayKey = currentDayKey(timezone, nowMs);
   const since = state.pendingSince;
   const publishedDay = Number.isFinite(since) && since > 0
@@ -26,12 +26,27 @@ export function recordConfirmedQuota(state, timezone, nowMs = Date.now(), produc
   if (state.publishDayKey !== dayKey) {
     state.publishDayKey = dayKey;
     state.publishedToday = 0;
+    state.publishedShortToday = 0;
+    state.publishedLongToday = 0;
+    state.publishedUnknownToday = 0;
     state.slotsUsedToday = [];
     state.publishedProductIdsToday = [];
   }
   // 极老记录连日期也没有时，保守地占今天一条额度，避免突破上限。
   if (publishedDay !== dayKey) return false;
   state.publishedToday = (state.publishedToday || 0) + 1;
+  const resolvedType = (durationType === 'short' || durationType === 'long')
+    ? durationType
+    : (state.pendingDurationType === 'short' || state.pendingDurationType === 'long')
+      ? state.pendingDurationType
+      : 'unknown';
+  if (resolvedType === 'short') {
+    state.publishedShortToday = (state.publishedShortToday || 0) + 1;
+  } else if (resolvedType === 'long') {
+    state.publishedLongToday = (state.publishedLongToday || 0) + 1;
+  } else {
+    state.publishedUnknownToday = (state.publishedUnknownToday || 0) + 1;
+  }
   const id = String(productId).trim();
   if (id) {
     state.publishedProductIdsToday = [...new Set([...(state.publishedProductIdsToday || []), id])];
@@ -41,11 +56,14 @@ export function recordConfirmedQuota(state, timezone, nowMs = Date.now(), produc
 
 // 检查"今天"有没有变；跨天了就把这个账号的计数清零。
 // 直接改传进来的state，返回是否发生了跨天重置，方便调用方决定要不要落盘/打日志。
-export function rolloverIfNewDay(state, timezone) {
-  const today = currentDayKey(timezone);
+export function rolloverIfNewDay(state, timezone, nowMs = Date.now()) {
+  const today = currentDayKey(timezone, nowMs);
   if (state.publishDayKey === today) return false;
   state.publishDayKey = today;
   state.publishedToday = 0;
+  state.publishedShortToday = 0;
+  state.publishedLongToday = 0;
+  state.publishedUnknownToday = 0;
   state.slotsUsedToday = [];
   state.publishedProductIdsToday = [];
   return true;

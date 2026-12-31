@@ -21,6 +21,8 @@ import {
 import * as controller from './controller.js';
 import { isAccountProcessing } from './orchestrator.js';
 import { validateAccountNames, renameAccountStates } from './stateStore.js';
+import { validateGlobalDurationMix, validateAccountDurationMix } from './durationMix.js';
+import { removeAccountDurationCache, pruneAccountDurationCache } from './videoDuration.js';
 import { recentLogs, subscribe } from './logBus.js';
 import { createAdapter } from './browserAdapters/index.js';
 import { sendTestNotification } from './notifier.js';
@@ -112,8 +114,11 @@ app.put('/api/settings', (req, res) => {
     settings.phoneGroupTimezones = loadSettings().phoneGroupTimezones;
     delete settings.problemFolder;
     settings.productMoveBreaker = productMoveBreaker(settings.productMoveBreaker);
-    validateAccountProblemFolders(settings, loadAllAccounts());
+    const allAccounts = loadAllAccounts();
+    validateAccountProblemFolders(settings, allAccounts);
+    validateGlobalDurationMix(settings, allAccounts);
     saveSettings(settings);
+    controller.invalidateSchedule();
     res.json({ ok: true });
   } catch (err) {
     handleError(res, err);
@@ -182,7 +187,11 @@ app.put('/api/accounts', (req, res) => {
     }
 
     validateAccountNames(accounts);
-    validateAccountProblemFolders(loadSettings(), accounts);
+    const currentSettings = loadSettings();
+    validateAccountProblemFolders(currentSettings, accounts);
+    for (const account of accounts) {
+      validateAccountDurationMix(currentSettings, account);
+    }
     const previous = loadAllAccounts();
     const oldNames = new Set(previous.map(a => a.name));
     const removed = new Set(previous.filter(a => !names.has(a.name)).map(a => a.name));
@@ -206,6 +215,21 @@ app.put('/api/accounts', (req, res) => {
       try { saveAccounts(accounts); }
       catch (err) { saveAccounts(previous); throw err; }
     } });
+    // 清理已删除账号和更换了视频根目录账号的时长缓存（已改名账号已由 renameAccountStates 迁移）。
+    const renameTargets = new Map(renames.map((r) => [r.to, r.from]));
+    const renameSources = new Set(renames.map((r) => r.from));
+    for (const old of previous) {
+      if (!names.has(old.name) && !renameSources.has(old.name)) {
+        try { removeAccountDurationCache(old.name); } catch { /* ignore */ }
+      }
+    }
+    const prevByName = new Map(previous.map((a) => [a.name, a]));
+    for (const acc of accounts) {
+      const prev = prevByName.get(renameTargets.get(acc.name) || acc.name);
+      if (prev && prev.videoFolder !== acc.videoFolder) {
+        try { pruneAccountDurationCache(acc.name, acc.videoFolder, []); } catch { /* ignore */ }
+      }
+    }
     controller.invalidateSchedule();
     res.json({ ok: true, warnings });
   } catch (err) {

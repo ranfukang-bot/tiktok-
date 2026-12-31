@@ -193,6 +193,51 @@
           </div>
         </div>
 
+        <div class="group" id="duration-settings-group">
+          <h3>视频时长分类与每日配比</h3>
+          <div class="form-grid">
+            <div class="field">
+              <label for="s-short-max-seconds">短视频时长上限（秒）</label>
+              <input type="number" min="0.1" step="0.1" id="s-short-max-seconds" value="15.5">
+              <div class="hint">不超过该时长的为短视频，超过的为长视频。修改后自动重新统计，不需要重新导入视频。</div>
+            </div>
+          </div>
+          <div class="duration-sub-block">
+            <div class="form-grid">
+              <div class="field span2">
+                <label><input type="checkbox" id="s-mix-enabled"> 启用每日视频时长配比</label>
+                <div class="hint">升级后默认关闭，仅自动统计长短视频库存。主动开启后按累计目标比例穿插选片；单个账号可覆盖此设置。</div>
+              </div>
+              <div class="field span2">
+                <label>快捷配比</label>
+                <div class="mix-presets" data-scope="global">
+                  <button type="button" class="mix-preset-btn" data-short="4" data-long="0">4短0长</button>
+                  <button type="button" class="mix-preset-btn" data-short="3" data-long="1">3短1长</button>
+                  <button type="button" class="mix-preset-btn" data-short="2" data-long="2">2短2长</button>
+                  <button type="button" class="mix-preset-btn" data-short="1" data-long="3">1短3长</button>
+                  <button type="button" class="mix-preset-btn" data-short="0" data-long="4">0短4长</button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="s-mix-short">每天短视频（条）</label>
+                <input type="number" min="0" step="1" id="s-mix-short" value="3">
+              </div>
+              <div class="field">
+                <label for="s-mix-long">每天长视频（条）</label>
+                <input type="number" min="0" step="1" id="s-mix-long" value="1">
+              </div>
+              <div class="field span2">
+                <div class="hint" id="s-mix-summary">每日合计：4条</div>
+                <div class="mix-sequence" id="s-mix-sequence"></div>
+              </div>
+              <div class="field span2">
+                <label><input type="checkbox" id="s-mix-fallback"> 某一类视频不足时，允许另一类视频补足</label>
+                <div class="hint">默认不勾选（严格按配比等待补库存，不暂停、不报红）。勾选后仅在目标类别确实无合格视频时才补发，且不超过每日总额度。</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div class="group">
           <h3>收件箱（视频自动归档）</h3>
           <div class="form-grid">
@@ -439,6 +484,51 @@
       </div>
 
       <div class="group">
+        <h3>视频时长发布配比</h3>
+        <div class="form-grid">
+          <div class="field span2">
+            <label for="a-mix-mode">发布方式</label>
+            <select id="a-mix-mode">
+              <option value="inherit">沿用全局设置</option>
+              <option value="custom">单独设置</option>
+              <option value="off">不限制视频时长</option>
+            </select>
+            <div class="hint" id="a-mix-inherit-hint"></div>
+            <div class="hint" id="a-mix-off-hint" style="display:none;">此账号不限制视频时长，按原队列顺序发布。</div>
+          </div>
+        </div>
+        <div id="a-mix-custom-fields" style="display:none;margin-top:10px;">
+          <div class="form-grid">
+            <div class="field span2">
+              <label>快捷配比</label>
+              <div class="mix-presets" data-scope="account">
+                <button type="button" class="mix-preset-btn" data-short="4" data-long="0">4短0长</button>
+                <button type="button" class="mix-preset-btn" data-short="3" data-long="1">3短1长</button>
+                <button type="button" class="mix-preset-btn" data-short="2" data-long="2">2短2长</button>
+                <button type="button" class="mix-preset-btn" data-short="1" data-long="3">1短3长</button>
+                <button type="button" class="mix-preset-btn" data-short="0" data-long="4">0短4长</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="a-mix-short">每天短视频（条）</label>
+              <input type="number" min="0" step="1" id="a-mix-short" value="2">
+            </div>
+            <div class="field">
+              <label for="a-mix-long">每天长视频（条）</label>
+              <input type="number" min="0" step="1" id="a-mix-long" value="2">
+            </div>
+            <div class="field span2">
+              <div class="hint" id="a-mix-summary">每日合计：4条</div>
+              <div class="mix-sequence" id="a-mix-sequence"></div>
+            </div>
+            <div class="field span2">
+              <label><input type="checkbox" id="a-mix-fallback"> 库存不足时允许其他类型补足</label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="group">
         <h3>TikTok Studio 通用识别</h3>
         <div class="hint">
           自动按页面结构识别上传、商品、AI声明、立即发布和检查结果，<b>无需选择国家或填写界面翻译</b>。
@@ -454,6 +544,18 @@
         <button type="submit" class="primary">保存</button>
       </div>
     </form>
+  </div>
+</div>
+
+<div id="duration-failed-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="duration-failed-title">
+  <div class="modal-box">
+    <h3 id="duration-failed-title">时长识别失败的视频</h3>
+    <div class="hint" style="margin-bottom:12px;">识别失败的视频不会暂停账号、不计入发布失败次数，也不会在开启配比时误占长短视频额度。替换或修复文件后点击「立即扫描」会重新识别。</div>
+    <div id="duration-failed-list" class="duration-failed-list"></div>
+    <div class="modal-actions">
+      <span style="flex:1;"></span>
+      <button type="button" id="duration-failed-close" class="primary">关闭</button>
+    </div>
   </div>
 </div>
 

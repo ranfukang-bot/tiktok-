@@ -5,6 +5,12 @@ import { createLogger } from './logger.js';
 import { deletePublishedFile } from './folderScanner.js';
 import { movedVideoCountsToday } from './problemVideos.js';
 import { currentDayKey, isWithinPostingWindow, nextPostingWindowStartMs, evaluateSlots, creditedSlotOnConfirm, slotTargetsForDay, recordConfirmedQuota, nextPublishableIndex } from './dailyQuota.js';
+import {
+  selectNextPublishableVideo,
+  resolveShortVideoMaxSeconds,
+  validateAccountDurationMix,
+} from './durationMix.js';
+import { getDurationInfo, removeItemDurationCache } from './videoDuration.js';
 
 let running = false;
 let loopPromise = null;
@@ -67,9 +73,13 @@ export function isRunning() {
 export function getStatus() {
   let accounts = [];
   let settingsError = null;
+  let shortVideoMaxSeconds = 15.5;
+  const durationSummary = { total: 0, short: 0, long: 0, unknown: 0, failed: 0 };
   try {
     const settings = loadSettings();
+    shortVideoMaxSeconds = resolveShortVideoMaxSeconds(settings);
     const plan = resolvePostingPlan(settings);
+    const nowMs = Date.now();
     let movedCounts = new Map();
     try { movedCounts = movedVideoCountsToday(); } catch { /* 记录读取失败不影响控制台状态 */ }
     accounts = loadAccounts().map((account) => {
@@ -84,52 +94,84 @@ export function getStatus() {
           processing: isAccountProcessing(account.name), retryAt: null, failedVideo: null,
           timezone: resolveTimezone(settings, account), timezoneSource: resolveTimezoneSource(settings, account),
           total: null, remaining: null, doneIndex: null, publishedToday: null, dailyLimit: null,
+          durationMix: null, durationInventory: null, durationPublishedToday: null,
+          nextDurationType: null, nextDurationIsFallback: false,
+          durationWaitReason: null, durationWaitMessage: '',
         };
       }
       const timezone = resolveTimezone(settings, account);
       const dailyLimit = resolveDailyLimit(settings, account);
-      // 这里只算展示用的数字，不落盘：真正的跨天重置由调度循环下一轮tick做，
-      // GET接口不该有副作用。跨天了就当作今天还没发过来显示，不用等下一轮tick。
-      const publishedToday = state.publishDayKey === currentDayKey(timezone) ? state.publishedToday || 0 : 0;
+      const dayKey = currentDayKey(timezone, nowMs);
       let inPostingWindow = true;
       let nextWindowStart = null;
       let slotsUsed = 0;
       let slotsTotal = 0;
+      let remainingSlotsToday = Infinity;
       if (plan.mode === 'slots') {
         const decision = evaluateSlots({
-          nowMs: Date.now(),
+          nowMs,
           timezone,
-          dayKey: currentDayKey(timezone),
+          dayKey,
           slots: plan.slots,
           accountName: account.name,
-          usedKeys: state.publishDayKey === currentDayKey(timezone) ? state.slotsUsedToday || [] : [],
+          usedKeys: state.publishDayKey === dayKey ? state.slotsUsedToday || [] : [],
         });
         slotsTotal = plan.slots.length;
+        remainingSlotsToday = decision.remainingSlots;
         slotsUsed = slotsTotal - decision.remainingSlots;
         inPostingWindow = Boolean(decision.due);
         nextWindowStart = decision.due ? null : decision.nextAt;
       } else {
-        inPostingWindow = isWithinPostingWindow(Date.now(), timezone, plan.window);
-        nextWindowStart = inPostingWindow ? null : nextPostingWindowStartMs(Date.now(), timezone, plan.window);
+        inPostingWindow = isWithinPostingWindow(nowMs, timezone, plan.window);
+        nextWindowStart = inPostingWindow ? null : nextPostingWindowStartMs(nowMs, timezone, plan.window);
       }
+
+      // 单个账号手改出非法时长配比时只隔离该账号，不能影响其余正常账号展示或调度。
+      let configError = null;
+      try {
+        validateAccountDurationMix(settings, account);
+      } catch (err) {
+        configError = err.message;
+      }
+
+      // 纯只读查询：绝不触发视频文件读取、队列重排或写盘。
+      const selection = selectNextPublishableVideo({
+        state,
+        settings,
+        account: configError ? { ...account, durationMix: { mode: 'off' } } : account,
+        timezone,
+        nowMs,
+        durationLookup: (item) => getDurationInfo(account, item),
+        remainingSlotsToday,
+      });
+
+      const publishedToday = selection.published.publishedToday;
+      const inv = selection.inventory;
+      const remaining = inv.short + inv.long + inv.unknown + inv.failed;
+      durationSummary.short += inv.short;
+      durationSummary.long += inv.long;
+      durationSummary.unknown += inv.unknown;
+      durationSummary.failed += inv.failed;
+      durationSummary.total += remaining;
+
       return {
         name: account.name,
         browser: account.browser,
         videoFolder: account.videoFolder,
         total: state.items.length,
         doneIndex: state.doneIndex,
-        remaining: Math.max(0, state.items.length - (state.doneIndex + 1)),
+        remaining,
         movedToday: movedCounts.get(account.name) || 0,
-        productLimitReached: state.doneIndex + 1 < state.items.length && nextPublishableIndex(state, timezone) < 0,
-        paused: state.paused,
-        pauseReason: state.pauseReason,
-        pauseCode: state.pauseCode,
+        productLimitReached: state.doneIndex + 1 < state.items.length && nextPublishableIndex(state, timezone, nowMs) < 0,
+        paused: configError ? true : state.paused,
+        pauseReason: configError || state.pauseReason,
+        pauseCode: configError ? 'config_error' : state.pauseCode,
         nextTime: state.nextTime,
         processing: isAccountProcessing(account.name),
         consecutiveFailures: state.consecutiveFailures || 0,
         retryAt: state.retryAt,
         retryCode: state.retryCode,
-        lastError: state.lastError,
+        lastError: configError || state.lastError,
         // 旧版只有待确认记录具备可靠索引，其他历史错误不能拿当前队首猜。
         failedVideo: state.failedVideo ?? (state.pauseCode === 'uncertain_publish' && Number.isInteger(state.pendingIndex)
           ? videoSnapshot(state.items[state.pendingIndex]) : null),
@@ -143,13 +185,64 @@ export function getStatus() {
         scheduleMode: plan.mode,
         slotsUsedToday: slotsUsed,
         slotsTotal,
-        missedSlotsToday: state.missedSlotsDayKey === currentDayKey(timezone) ? (state.missedSlotsToday || []).length : 0,
+        missedSlotsToday: state.missedSlotsDayKey === dayKey ? (state.missedSlotsToday || []).length : 0,
+        durationMix: configError ? null : {
+          enabled: selection.mix.enabled,
+          mode: selection.mix.mode,
+          source: selection.mix.source,
+          shortTarget: selection.mix.shortTarget,
+          longTarget: selection.mix.longTarget,
+          allowFallback: selection.mix.allowFallback,
+          legacyDeferred: selection.mix.legacyDeferred,
+          unclassifiedLegacyToday: selection.mix.unclassifiedLegacyToday,
+        },
+        durationInventory: {
+          short: inv.short,
+          long: inv.long,
+          unknown: inv.unknown,
+          failed: inv.failed,
+          shortPublishable: inv.shortPublishable,
+          longPublishable: inv.longPublishable,
+          shortPublishableProducts: inv.shortPublishableProducts,
+          longPublishableProducts: inv.longPublishableProducts,
+          failedVideos: inv.failedVideos,
+        },
+        durationPublishedToday: {
+          short: selection.published.short,
+          long: selection.published.long,
+          unknown: selection.published.unknown,
+        },
+        nextDurationType: configError ? null : (
+          selection.eligible && (selection.durationType === 'short' || selection.durationType === 'long')
+            ? selection.durationType
+            : null
+        ),
+        nextDurationIsFallback: configError ? false : Boolean(selection.eligible && selection.isFallback),
+        durationWaitReason: configError ? null : (selection.eligible ? null : selection.reason),
+        durationWaitMessage: configError ? '' : (selection.eligible ? '' : (selection.waitMessage || '')),
       };
     });
   } catch (err) {
     settingsError = err.message;
   }
-  return { running, lastTickAt, lastTickError, settingsError, accounts, stateStoragePolicy: 'atomic-isolation-v1', productIssuePolicy: 'move-aside-v2', slotCompletionPolicy: 'finish-started-upload', schedulerPolicy: 'single-flight-v1', profileClosePolicy: 'close-before-retry-v1', uploadSelectionPolicy: 'match-video-accept-v3', checksRecoveryPolicy: 'content-ready-fallback-v1', pageLogPolicy: 'polled-buffer-v1' };
+  return {
+    running,
+    lastTickAt,
+    lastTickError,
+    settingsError,
+    accounts,
+    shortVideoMaxSeconds,
+    durationSummary,
+    durationMixPolicy: 'duration-mix-v1',
+    stateStoragePolicy: 'atomic-isolation-v1',
+    productIssuePolicy: 'move-aside-v2',
+    slotCompletionPolicy: 'finish-started-upload',
+    schedulerPolicy: 'single-flight-v1',
+    profileClosePolicy: 'close-before-retry-v1',
+    uploadSelectionPolicy: 'match-video-accept-v3',
+    checksRecoveryPolicy: 'content-ready-fallback-v1',
+    pageLogPolicy: 'polled-buffer-v1',
+  };
 }
 
 export async function resolveUncertain(accountName, decision) {
@@ -175,7 +268,7 @@ export async function resolveUncertain(accountName, decision) {
     const plan = resolvePostingPlan(settings);
     const account = loadAllAccounts().find((a) => a.name === accountName);
     const timezone = resolveTimezone(settings, account || { name: accountName });
-    recordConfirmedQuota(state, timezone, Date.now(), publishedItem?.productId || '');
+    recordConfirmedQuota(state, timezone, Date.now(), publishedItem?.productId || '', state.pendingDurationType);
     state.consecutiveProductMoves = [];
     const dayKey = state.publishDayKey;
     if (plan.mode === 'slots') {
@@ -198,13 +291,16 @@ export async function resolveUncertain(accountName, decision) {
   state.pendingIndex = null;
   state.pendingSince = null;
   state.pendingSlot = null;
+  state.pendingDurationMs = null;
+  state.pendingDurationType = null;
   setState(accountName, state);
 
   if (publishedItem && settings.deleteAfterPublish !== false) {
     const account = loadAllAccounts().find((a) => a.name === accountName);
     if (account) {
       const log = createLogger(accountName);
-      await deletePublishedFile(account.videoFolder, publishedItem, log);
+      const removed = await deletePublishedFile(account.videoFolder, publishedItem, log);
+      if (removed) removeItemDurationCache(account, publishedItem);
     }
   }
 }

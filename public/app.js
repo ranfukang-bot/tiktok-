@@ -61,6 +61,166 @@ function fmtRemaining(ms) {
   return `还要 ${m} 分 ${s} 秒`;
 }
 
+// ===================== 时长配比纯辅助函数 =====================
+
+function predictMixSequence(shortTarget, longTarget) {
+  const sT = Math.max(0, Math.floor(Number(shortTarget) || 0));
+  const lT = Math.max(0, Math.floor(Number(longTarget) || 0));
+  const N = sT + lT;
+  if (N <= 0 || N > 60) return [];
+  const seq = [];
+  let s = 0, l = 0;
+  while (s + l < N) {
+    const canS = s < sT, canL = l < lT;
+    let pick;
+    if (canS && !canL) pick = 'short';
+    else if (!canS && canL) pick = 'long';
+    else {
+      const k = s + l + 1;
+      const sd = k * sT - s * N;
+      const ld = k * lT - l * N;
+      if (sd > ld) pick = 'short';
+      else if (ld > sd) pick = 'long';
+      else if (sT > lT) pick = 'short';
+      else if (lT > sT) pick = 'long';
+      else pick = 'short';
+    }
+    seq.push(pick);
+    if (pick === 'short') s += 1;
+    else l += 1;
+  }
+  return seq;
+}
+
+function renderSequenceBadges(seq) {
+  if (!seq.length) return '';
+  return '预计发布顺序：' + seq.map((t) =>
+    t === 'short'
+      ? '<span class="dur-badge short">短视频</span>'
+      : '<span class="dur-badge long">长视频</span>'
+  ).join('<span class="mix-seq-arrow">→</span>');
+}
+
+function parseStrictNonNegInt(raw) {
+  const s = String(raw ?? '').trim();
+  if (!/^\d+$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function validateMixUi({ shortRaw, longRaw, enabled, dailyLimit, slotCount, labelPrefix = '' }) {
+  const short = parseStrictNonNegInt(shortRaw);
+  const long = parseStrictNonNegInt(longRaw);
+  if (short === null) return { error: `${labelPrefix}每天短视频数量必须是非负整数`, short: null, long: null };
+  if (long === null) return { error: `${labelPrefix}每天长视频数量必须是非负整数`, short: null, long: null };
+  const total = short + long;
+  if (enabled && total <= 0) return { error: `${labelPrefix}启用时长配比时，短视频和长视频目标不能同时为 0`, short, long };
+  if (enabled && Number.isFinite(dailyLimit) && dailyLimit > 0 && total > dailyLimit) {
+    return { error: `${labelPrefix}短视频与长视频合计${total}条，超过每日发布上限${dailyLimit}条，请调整`, short, long };
+  }
+  if (enabled && Number.isFinite(slotCount) && slotCount > 0 && total > slotCount) {
+    return { error: `${labelPrefix}短视频与长视频合计${total}条，超过每日发布时间节点数量${slotCount}个，请调整`, short, long };
+  }
+  return { error: '', short, long, total };
+}
+
+function syncPresetHighlight(scope, shortVal, longVal) {
+  document.querySelectorAll(`.mix-presets[data-scope="${scope}"] .mix-preset-btn`).forEach((btn) => {
+    const match = Number(btn.dataset.short) === Number(shortVal) && Number(btn.dataset.long) === Number(longVal);
+    btn.classList.toggle('active', match);
+  });
+}
+
+function effectiveFormSlotCount() {
+  const useSlots = document.getElementById('s-slots-enabled')?.checked;
+  if (!useSlots) return Infinity;
+  const rows = document.querySelectorAll('#slots-editor .slot-row').length;
+  return rows > 0 ? rows : Infinity;
+}
+
+function updateGlobalMixPreview() {
+  const enabled = Boolean(document.getElementById('s-mix-enabled')?.checked);
+  const shortRaw = document.getElementById('s-mix-short')?.value;
+  const longRaw = document.getElementById('s-mix-long')?.value;
+  const limitRaw = Number(document.getElementById('s-daily-limit')?.value) || 0;
+  const dailyLimit = limitRaw > 0 ? limitRaw : Infinity;
+  const slotCount = effectiveFormSlotCount();
+  const check = validateMixUi({ shortRaw, longRaw, enabled, dailyLimit, slotCount });
+  const sumEl = document.getElementById('s-mix-summary');
+  const seqEl = document.getElementById('s-mix-sequence');
+  syncPresetHighlight('global', check.short, check.long);
+  if (check.error) {
+    if (sumEl) sumEl.innerHTML = `<span class="mix-error">${escapeHtml(check.error)}</span>`;
+    if (seqEl) seqEl.innerHTML = '';
+    return;
+  }
+  if (sumEl) {
+    sumEl.textContent = `每日合计：${check.total}条${enabled ? '' : '（当前未启用配比，开启后生效）'}`;
+  }
+  if (seqEl) {
+    seqEl.innerHTML = check.total > 0 ? renderSequenceBadges(predictMixSequence(check.short, check.long)) : '';
+  }
+}
+
+function formatGlobalMixDescription() {
+  const g = currentSettings?.durationMix || {};
+  if (!g.enabled) return '当前生效：全局未启用时长配比（按原队列顺序发布）。';
+  const s = Number.isInteger(g.short) ? g.short : 3;
+  const l = Number.isInteger(g.long) ? g.long : 1;
+  return `当前生效：每天${s}条短视频、${l}条长视频${g.allowFallback ? '（库存不足允许补足）' : '（严格按配比等待）'}。`;
+}
+
+function updateAccountMixUI() {
+  const mode = document.getElementById('a-mix-mode')?.value || 'inherit';
+  const inheritHint = document.getElementById('a-mix-inherit-hint');
+  const offHint = document.getElementById('a-mix-off-hint');
+  const customBox = document.getElementById('a-mix-custom-fields');
+  if (inheritHint) {
+    inheritHint.style.display = mode === 'inherit' ? 'block' : 'none';
+    inheritHint.textContent = formatGlobalMixDescription();
+  }
+  if (offHint) offHint.style.display = mode === 'off' ? 'block' : 'none';
+  if (customBox) customBox.style.display = mode === 'custom' ? 'block' : 'none';
+  if (mode === 'custom') updateAccountMixPreview();
+}
+
+function accountEffectiveDailyLimit(previous) {
+  const raw = previous && previous.dailyPublishLimit !== undefined && previous.dailyPublishLimit !== null
+    ? previous.dailyPublishLimit
+    : currentSettings?.dailyPublishLimit;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : Infinity;
+}
+
+function currentSettingsSlotCount() {
+  const ps = currentSettings?.postingSlots;
+  if (ps && ps.enabled === false) return Infinity;
+  return Array.isArray(ps?.slots) && ps.slots.length ? ps.slots.length : 4;
+}
+
+function updateAccountMixPreview() {
+  const originalName = document.getElementById('a-original-name')?.value;
+  const previous = accountsConfig.find((a) => a.name === originalName);
+  const shortRaw = document.getElementById('a-mix-short')?.value;
+  const longRaw = document.getElementById('a-mix-long')?.value;
+  const check = validateMixUi({
+    shortRaw,
+    longRaw,
+    enabled: true,
+    dailyLimit: accountEffectiveDailyLimit(previous),
+    slotCount: currentSettingsSlotCount(),
+  });
+  const sumEl = document.getElementById('a-mix-summary');
+  const seqEl = document.getElementById('a-mix-sequence');
+  syncPresetHighlight('account', check.short, check.long);
+  if (check.error) {
+    if (sumEl) sumEl.innerHTML = `<span class="mix-error">${escapeHtml(check.error)}</span>`;
+    if (seqEl) seqEl.innerHTML = '';
+    return;
+  }
+  if (sumEl) sumEl.textContent = `每日合计：${check.total}条`;
+  if (seqEl) seqEl.innerHTML = renderSequenceBadges(predictMixSequence(check.short, check.long));
+}
+
 // ===================== 账号列表渲染 =====================
 
 // 顶部概览：进来第一眼要能回答"几个号在跑 / 今天发了多少 / 还剩多少没发 /
@@ -75,23 +235,52 @@ function renderStats() {
   let quotaToday = 0;
   let pending = 0;
   let needsMe = 0;
+  let sumShort = 0;
+  let sumLong = 0;
+  let sumUnknown = 0;
+  let sumFailed = 0;
+  let hasDuration = Boolean(statusData.durationSummary);
+
   for (const r of runtimes) {
     publishedToday += r.publishedToday || 0;
     if (r.dailyLimit) quotaToday += r.dailyLimit;
     pending += r.remaining || 0;
     if (r.paused) needsMe += 1;
+    if (!statusData.durationSummary && r.durationInventory) {
+      hasDuration = true;
+      sumShort += r.durationInventory.short || 0;
+      sumLong += r.durationInventory.long || 0;
+      sumUnknown += r.durationInventory.unknown || 0;
+      sumFailed += r.durationInventory.failed || 0;
+    }
+  }
+  if (statusData.durationSummary) {
+    sumShort = statusData.durationSummary.short || 0;
+    sumLong = statusData.durationSummary.long || 0;
+    sumUnknown = statusData.durationSummary.unknown || 0;
+    sumFailed = statusData.durationSummary.failed || 0;
   }
 
-  const tile = (k, v, unit, alert) =>
+  const tile = (k, v, unit, alert, extra = '') =>
     `<div class="stat${alert ? ' alert' : ''}">
        <span class="k">${k}</span>
        <span class="v">${v}${unit ? `<small>${unit}</small>` : ''}</span>
+       ${extra}
      </div>`;
+
+  const breakdownHtml = hasDuration
+    ? `<div class="stat-breakdown">
+         <span class="dur-pill short">短视频 ${sumShort}条</span>
+         <span class="dur-pill long">长视频 ${sumLong}条</span>
+         ${sumUnknown > 0 ? `<span class="dur-pill pending">待识别 ${sumUnknown}条</span>` : ''}
+         ${sumFailed > 0 ? `<span class="dur-pill failed">识别失败 ${sumFailed}条</span>` : ''}
+       </div>`
+    : '';
 
   box.innerHTML = [
     tile('启用中的账号', enabled, accountsConfig.length > enabled ? `/ 共 ${accountsConfig.length}` : ''),
     tile('今天已发布', publishedToday, quotaToday ? `/ ${quotaToday}` : ''),
-    tile('待发布视频', pending, '条'),
+    tile('待发布视频', pending, '条', false, breakdownHtml),
     tile('需要你处理', needsMe, needsMe ? '个账号' : '', needsMe > 0),
   ].join('');
 }
@@ -250,12 +439,58 @@ function renderAccounts() {
 
     // 还没扫描过的账号没有进度可言，那一格整个不显示，别摆一个"已发 -"在那
     const progressHtml = runtime && !corrupt
-      ? `<span class="progress">已发 ${runtime.doneIndex + 1 < 0 ? 0 : runtime.doneIndex + 1}/${runtime.total}</span>`
+      ? `<span class="progress">待发布 ${runtime.remaining ?? 0}条</span>`
       : '';
     const quotaBadge =
-      runtime && runtime.dailyLimit
-        ? `<span class="tag" title="今日已发/每日上限">今日 ${runtime.publishedToday}/${runtime.dailyLimit}</span>`
+      runtime && !corrupt
+        ? (runtime.dailyLimit
+          ? `<span class="tag" title="今日已发/每日上限">今日已发 ${runtime.publishedToday}/${runtime.dailyLimit}</span>`
+          : `<span class="tag" title="今日已发">今日已发 ${runtime.publishedToday || 0}</span>`)
         : '';
+    const inv = runtime?.durationInventory;
+    const pubDur = runtime?.durationPublishedToday || { short: 0, long: 0, unknown: 0 };
+    const mix = runtime?.durationMix;
+    const mixTargetsActive = Boolean(mix?.enabled && !mix?.legacyDeferred);
+    let durationHtml = '';
+    if (runtime && !corrupt && inv) {
+      const shortNoProduct = inv.short > 0 && inv.shortPublishable === 0;
+      const longNoProduct = inv.long > 0 && inv.longPublishable === 0;
+      const nextLabel = runtime.nextDurationType === 'short' ? '短视频' : runtime.nextDurationType === 'long' ? '长视频' : '';
+      const hasFoot = Boolean(nextLabel || inv.unknown > 0 || inv.failed > 0);
+      const footHtml = hasFoot
+        ? `<div class="ac-dur-foot">
+             ${nextLabel ? `<span class="ac-dur-next">下一条：<span class="dur-badge ${runtime.nextDurationType}">${nextLabel}</span>${runtime.nextDurationIsFallback ? '<span class="dur-fallback-tag">补发</span>' : ''}</span>` : ''}
+             ${inv.unknown > 0 ? `<span class="dur-pill pending">待识别 ${inv.unknown}条</span>` : ''}
+             ${inv.failed > 0 ? `<button type="button" class="dur-failed-btn" data-action="show-duration-failed" data-name="${escapeAttr(account.name)}">识别失败 ${inv.failed}条</button>` : ''}
+           </div>`
+        : '';
+      const legacyNote = mix?.legacyDeferred && mix.unclassifiedLegacyToday > 0
+        ? `<div class="ac-dur-note">今日另有 ${mix.unclassifiedLegacyToday} 条历史视频未分类（配比次日生效）</div>`
+        : (pubDur.unknown > 0 ? `<div class="ac-dur-note">今日另有 ${pubDur.unknown} 条未分类</div>` : '');
+      const waitNote = !runtime.paused && !runtime.quotaExhausted && runtime.durationWaitMessage
+        ? `<div class="ac-dur-wait">${escapeHtml(runtime.durationWaitMessage)}</div>`
+        : '';
+      durationHtml = `
+        <div class="ac-duration">
+          <div class="ac-dur-grid">
+            <div class="ac-dur-row">
+              <span class="dur-badge short">短视频</span>
+              <span class="ac-dur-stat">库存 <strong>${inv.short}</strong>条</span>
+              <span class="ac-dur-stat">今日 ${mixTargetsActive ? `<strong>${pubDur.short}</strong>/${mix.shortTarget}` : `<strong>${pubDur.short}</strong>`}</span>
+              ${shortNoProduct ? '<span class="dur-warn-inline">今日暂无可发商品</span>' : ''}
+            </div>
+            <div class="ac-dur-row">
+              <span class="dur-badge long">长视频</span>
+              <span class="ac-dur-stat">库存 <strong>${inv.long}</strong>条</span>
+              <span class="ac-dur-stat">今日 ${mixTargetsActive ? `<strong>${pubDur.long}</strong>/${mix.longTarget}` : `<strong>${pubDur.long}</strong>`}</span>
+              ${longNoProduct ? '<span class="dur-warn-inline">今日暂无可发商品</span>' : ''}
+            </div>
+          </div>
+          ${footHtml}
+          ${legacyNote}
+          ${waitNote}
+        </div>`;
+    }
     const groupName = phoneGroupOf(account);
     const groupTimezone = groupName && Object.hasOwn(groupTimezones, groupName) ? groupTimezones[groupName] : '';
     const timezone = runtime?.timezone || account.timezone || groupTimezone || globalTimezone;
@@ -287,12 +522,13 @@ function renderAccounts() {
         ${stateHtml}
       </div>
       <div class="ac-meta">
-        ${progressHtml}
         ${quotaBadge}
+        ${progressHtml}
         ${timezoneBadge}
         ${runtime?.movedToday > 0 ? `<span class="tag">今天移走 ${runtime.movedToday} 条</span>` : ''}
         ${runtime && runtime.scheduleMode === 'slots' ? `<span class="tag">今日错过 ${runtime.missedSlotsToday || 0} 个节点</span>` : ''}
       </div>
+      ${durationHtml}
       <div class="ac-path" title="${escapeAttr(account.videoFolder)}">${escapeHtml(account.videoFolder)}</div>
       <div class="actions">${actions.join('')}</div>
       ${runtime && runtime.paused && runtime.pauseReason ? `<div class="reason">${videoErrorHtml(runtime)}${escapeHtml(runtime.pauseReason)}${corrupt ? '<br>先核对今天的发布记录，再备份并修复该文件，点「立即扫描」检查。不要直接清空，以免重复发布。' : ''}</div>` : ''}
@@ -331,6 +567,10 @@ document.getElementById('accounts-list').addEventListener('click', async (e) => 
     }
     if (action === 'edit') {
       openAccountModal(Number(btn.dataset.idx));
+      return;
+    }
+    if (action === 'show-duration-failed') {
+      openDurationFailedModal(btn.dataset.name);
       return;
     }
     const name = btn.dataset.name;
@@ -387,9 +627,41 @@ function openAccountModal(idx) {
   document.getElementById('a-problem-folder').value = account.problemFolder || '';
   document.getElementById('a-hashtags').value = (account.hashtagKeywords || ['fyp', 'tiktok', 'tiktokshop']).join(',');
 
+  const accMix = account.durationMix && typeof account.durationMix === 'object' ? account.durationMix : {};
+  document.getElementById('a-mix-mode').value = ['inherit', 'custom', 'off'].includes(accMix.mode) ? accMix.mode : 'inherit';
+  document.getElementById('a-mix-short').value = Number.isInteger(accMix.short) ? accMix.short : 2;
+  document.getElementById('a-mix-long').value = Number.isInteger(accMix.long) ? accMix.long : 2;
+  document.getElementById('a-mix-fallback').checked = Boolean(accMix.allowFallback);
+  updateAccountMixUI();
+
   updateBrowserFields({ reload: true });
   modal.classList.remove('hidden');
 }
+
+function openDurationFailedModal(accountName) {
+  const runtime = (statusData.accounts || []).find((a) => a.name === accountName);
+  const failedVideos = runtime?.durationInventory?.failedVideos || [];
+  document.getElementById('duration-failed-title').textContent = `${accountName} — 识别失败的视频（${failedVideos.length}条）`;
+  const listEl = document.getElementById('duration-failed-list');
+  if (!failedVideos.length) {
+    listEl.innerHTML = '<div class="muted">当前没有识别失败的视频。</div>';
+  } else {
+    listEl.innerHTML = failedVideos.map((v) => `
+      <div class="duration-failed-item">
+        <div class="name">${escapeHtml(v.filename || v.relativePath)}</div>
+        ${v.relativePath && v.relativePath !== v.filename ? `<div class="path">${escapeHtml(v.relativePath)}</div>` : ''}
+        <div class="err">原因：${escapeHtml(v.reason || '未知错误')}${v.failCount > 1 ? `（已尝试 ${v.failCount} 次）` : ''}</div>
+      </div>`).join('');
+  }
+  document.getElementById('duration-failed-modal').classList.remove('hidden');
+}
+
+document.getElementById('duration-failed-close').addEventListener('click', () => {
+  document.getElementById('duration-failed-modal').classList.add('hidden');
+});
+document.getElementById('duration-failed-modal').addEventListener('click', (e) => {
+  if (e.target === e.currentTarget) e.currentTarget.classList.add('hidden');
+});
 
 function closeAccountModal() {
   modal.classList.add('hidden');
@@ -547,6 +819,34 @@ accountForm.addEventListener('submit', async (e) => {
     account.browserId = document.getElementById('a-profileid').value.trim();
   }
 
+  const mixMode = document.getElementById('a-mix-mode').value;
+  if (mixMode === 'custom') {
+    const check = validateMixUi({
+      shortRaw: document.getElementById('a-mix-short').value,
+      longRaw: document.getElementById('a-mix-long').value,
+      enabled: true,
+      dailyLimit: accountEffectiveDailyLimit(previous),
+      slotCount: currentSettingsSlotCount(),
+      labelPrefix: `账号「${account.name}」：`,
+    });
+    if (check.error) {
+      const el = document.getElementById('account-form-error');
+      el.textContent = check.error;
+      el.classList.remove('hidden');
+      return;
+    }
+    account.durationMix = {
+      mode: 'custom',
+      short: check.short,
+      long: check.long,
+      allowFallback: document.getElementById('a-mix-fallback').checked,
+    };
+  } else if (mixMode === 'off') {
+    account.durationMix = { mode: 'off' };
+  } else {
+    account.durationMix = { mode: 'inherit' };
+  }
+
   // 保留原有账号的启用状态等未在表单里出现的字段
   const existingIdx = accountsConfig.findIndex((a) => a.name === originalName);
   const next = [...accountsConfig];
@@ -686,6 +986,7 @@ document.getElementById('s-slot-add').addEventListener('click', () => {
   slotRows = readSlotsFromForm();
   slotRows.push({ start: '12:00', end: '13:00', label: '' });
   renderSlots();
+  updateGlobalMixPreview();
 });
 document.getElementById('slots-editor').addEventListener('click', (e) => {
   const del = e.target.closest('.slot-del');
@@ -693,10 +994,35 @@ document.getElementById('slots-editor').addEventListener('click', (e) => {
   slotRows = readSlotsFromForm();
   slotRows.splice(Number(del.closest('.slot-row').dataset.idx), 1);
   renderSlots();
+  updateGlobalMixPreview();
 });
-document.getElementById('slots-editor').addEventListener('input', updateSlotsSummary);
-document.getElementById('s-daily-limit').addEventListener('input', updateSlotsSummary);
-document.getElementById('s-slots-enabled').addEventListener('change', updateScheduleMode);
+document.getElementById('slots-editor').addEventListener('input', () => { updateSlotsSummary(); updateGlobalMixPreview(); });
+document.getElementById('s-daily-limit').addEventListener('input', () => { updateSlotsSummary(); updateGlobalMixPreview(); });
+document.getElementById('s-slots-enabled').addEventListener('change', () => { updateScheduleMode(); updateGlobalMixPreview(); });
+
+document.getElementById('s-mix-enabled').addEventListener('change', updateGlobalMixPreview);
+document.getElementById('s-mix-short').addEventListener('input', updateGlobalMixPreview);
+document.getElementById('s-mix-long').addEventListener('input', updateGlobalMixPreview);
+document.getElementById('a-mix-mode').addEventListener('change', updateAccountMixUI);
+document.getElementById('a-mix-short').addEventListener('input', updateAccountMixPreview);
+document.getElementById('a-mix-long').addEventListener('input', updateAccountMixPreview);
+
+document.querySelectorAll('.mix-presets').forEach((container) => {
+  container.addEventListener('click', (e) => {
+    const btn = e.target.closest('.mix-preset-btn');
+    if (!btn) return;
+    const scope = container.dataset.scope;
+    if (scope === 'global') {
+      document.getElementById('s-mix-short').value = btn.dataset.short;
+      document.getElementById('s-mix-long').value = btn.dataset.long;
+      updateGlobalMixPreview();
+    } else if (scope === 'account') {
+      document.getElementById('a-mix-short').value = btn.dataset.short;
+      document.getElementById('a-mix-long').value = btn.dataset.long;
+      updateAccountMixPreview();
+    }
+  });
+});
 
 // 两种模式二选一，只显示当前这套的输入框，免得两套摆在一起看不出哪个在生效
 function updateScheduleMode() {
@@ -826,6 +1152,12 @@ function fillSettingsForm(settings) {
   document.getElementById('s-delete-after-publish').checked = settings.deleteAfterPublish !== false;
   document.getElementById('s-close-profile').checked = settings.closeProfileAfterCycle !== false;
   document.getElementById('s-daily-limit').value = settings.dailyPublishLimit ?? 0;
+  document.getElementById('s-short-max-seconds').value = settings.shortVideoMaxSeconds ?? 15.5;
+  const gMix = settings.durationMix && typeof settings.durationMix === 'object' ? settings.durationMix : {};
+  document.getElementById('s-mix-enabled').checked = Boolean(gMix.enabled);
+  document.getElementById('s-mix-short').value = Number.isInteger(gMix.short) ? gMix.short : 3;
+  document.getElementById('s-mix-long').value = Number.isInteger(gMix.long) ? gMix.long : 1;
+  document.getElementById('s-mix-fallback').checked = Boolean(gMix.allowFallback);
   document.getElementById('s-timezone').value = settings.timezone || 'Asia/Jakarta';
   document.getElementById('s-inbox').value = settings.inboxFolder || '';
   document.getElementById('s-product-move-breaker').value = settings.productMoveBreaker ?? 3;
@@ -844,6 +1176,7 @@ function fillSettingsForm(settings) {
   usingDefaultSlots = !Array.isArray(slotCfg.slots) || !slotCfg.slots.length;
   renderSlots();
   updateScheduleMode();
+  updateGlobalMixPreview();
 
   const notif = settings.notifications || {};
   document.getElementById('s-notify-enabled').checked = Boolean(notif.enabled);
@@ -882,6 +1215,32 @@ document.getElementById('settings-form').addEventListener('submit', async (e) =>
   settings.deleteAfterPublish = document.getElementById('s-delete-after-publish').checked;
   settings.closeProfileAfterCycle = document.getElementById('s-close-profile').checked;
   settings.dailyPublishLimit = Number(document.getElementById('s-daily-limit').value) || 0;
+  const shortMaxVal = Number(document.getElementById('s-short-max-seconds').value);
+  if (!Number.isFinite(shortMaxVal) || shortMaxVal <= 0) {
+    showGlobalError('短视频时长上限必须是大于 0 的有效数值（支持小数）');
+    return;
+  }
+  const mixEnabled = document.getElementById('s-mix-enabled').checked;
+  const useSlotsForMix = document.getElementById('s-slots-enabled').checked;
+  const slotsForMix = readSlotsFromForm();
+  const mixCheck = validateMixUi({
+    shortRaw: document.getElementById('s-mix-short').value,
+    longRaw: document.getElementById('s-mix-long').value,
+    enabled: mixEnabled,
+    dailyLimit: settings.dailyPublishLimit > 0 ? settings.dailyPublishLimit : Infinity,
+    slotCount: useSlotsForMix && slotsForMix.length ? slotsForMix.length : Infinity,
+  });
+  if (mixCheck.error) {
+    showGlobalError(mixCheck.error);
+    return;
+  }
+  settings.shortVideoMaxSeconds = shortMaxVal;
+  settings.durationMix = {
+    enabled: mixEnabled,
+    short: mixCheck.short,
+    long: mixCheck.long,
+    allowFallback: document.getElementById('s-mix-fallback').checked,
+  };
   settings.timezone = document.getElementById('s-timezone').value;
   settings.inboxFolder = document.getElementById('s-inbox').value.trim();
   settings.productMoveBreaker = Number(document.getElementById('s-product-move-breaker').value);
@@ -931,6 +1290,7 @@ document.getElementById('settings-form').addEventListener('submit', async (e) =>
     await api('PUT', '/api/settings', settings);
     currentSettings = settings;
     showGlobalError(null);
+    await refreshStatus();
     alert('已保存');
   } catch (err) {
     showGlobalError(err.message);

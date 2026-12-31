@@ -23,6 +23,15 @@
   "closeProfileAfterCycle": true,
   "_quota说明": "每个账号每天最多发几条，按 timezone 指定的时区算一天的边界，超过就停下等第二天当地0点自动刷新额度。dailyPublishLimit 填0表示不限制。timezone 支持任意 IANA 时区（网页上有完整下拉可选），做哪个地区就填哪个地区的时区。",
   "dailyPublishLimit": 4,
+  "_shortVideoMaxSeconds说明": "视频时长分类上限（秒，支持小数）。不超过该时长的为短视频，超过的为长视频；修改后按缓存的真实毫秒时长自动重新统计，不重新读取视频文件。",
+  "shortVideoMaxSeconds": 15.5,
+  "_durationMix说明": "每日视频时长发布配比。升级后默认关闭（enabled=false），仅自动统计长短视频库存，不改变原有发布顺序。开启后按累计目标比例穿插选片；allowFallback=false 时库存不足只等待不补发。",
+  "durationMix": {
+    "enabled": false,
+    "short": 3,
+    "long": 1,
+    "allowFallback": false
+  },
   "timezone": "Asia/Jakarta",
   "_inboxFolder说明": "收件箱：填一个文件夹路径(一般就是浏览器的下载目录)，把文件名为 <商品ID>.mp4 的视频丢进去，程序会按品单(state/joblist.json)里指定的账号自动送进对应账号的视频文件夹。认不出来的文件原样不动，目标文件夹有同名文件时不覆盖，刚写完不到15秒的文件先不碰(可能还在下载)。留空就是关掉这个功能。商品ID就是 FastMoss 详情页地址末尾那串数字。",
   "inboxFolder": "",

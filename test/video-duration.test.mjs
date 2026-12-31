@@ -1,0 +1,240 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import {
+  getVideoDurationMs,
+  classifyVideoDuration,
+} from '../src/videoDuration.js';
+import { syncFilesIntoQueue } from '../src/folderScanner.js';
+
+const repo = path.resolve(import.meta.dirname, '..');
+const fixturesDir = path.join(repo, 'test', 'fixtures', 'videos');
+
+async function isolatedDuration(t) {
+  const root = fs.mkdtempSync(path.join(repo, '.scheduler-test-'));
+  fs.cpSync(path.join(repo, 'src'), path.join(root, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'state'), { recursive: true });
+  const mod = await import(pathToFileURL(path.join(root, 'src', 'videoDuration.js')));
+  t.after(async () => {
+    await mod.flushDurationCache();
+    mod.resetDurationCacheForTests({ deleteFile: true });
+    if (path.dirname(root) === repo && path.basename(root).startsWith('.scheduler-test-')) {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+  return { root, mod };
+}
+
+function makeRecord(videoFolder, relativePath) {
+  const full = path.join(videoFolder, relativePath.split('/').join(path.sep));
+  const st = fs.statSync(full);
+  return {
+    filename: path.basename(relativePath),
+    relativePath,
+    productId: path.basename(relativePath).replace(/\.[^.]+$/, ''),
+    size: st.size,
+    mtimeMs: Math.round(st.mtimeMs),
+  };
+}
+
+// ===== 真实视频容器与分界值分类测试 =====
+const expectedFixtures = [
+  ['short-10s.mp4', 10000, 'short', '10秒视频'],
+  ['short-15s.mp4', 15000, 'short', '15秒视频'],
+  ['short-15.03s.mp4', 15030, 'short', '15.03秒视频'],
+  ['short-15.5s.mp4', 15500, 'short', '15.5秒视频'],
+  ['long-15.6s.mp4', 15600, 'long', '分界值以上15.6秒视频'],
+  ['long-29.9s.mp4', 29900, 'long', '29.9秒视频'],
+  ['long-30s-moov-end.mp4', 30000, 'long', '30秒 moov 在末尾的真实 MP4'],
+  ['long-30s.mov', 30000, 'long', '真实 MOV 文件'],
+  ['short-12s.webm', 12000, 'short', '真实 WebM 文件'],
+  ['long-60s.avi', 60000, 'long', '60秒真实 AVI 文件'],
+];
+
+for (const [file, expectedMs, expectedType, label] of expectedFixtures) {
+  test(`真实视频识别：${label} (${file})`, async () => {
+    const ms = await getVideoDurationMs(path.join(fixturesDir, file));
+    assert.ok(Math.abs(ms - expectedMs) <= 20, `期望约 ${expectedMs}ms，实际 ${ms}ms`);
+    assert.equal(classifyVideoDuration(ms, 15.5), expectedType);
+  });
+}
+
+test('无效时长（0/负数/NaN/Infinity/非数字）绝不能归类为短视频', () => {
+  for (const invalid of [0, -1, -15000, NaN, Infinity, -Infinity, null, undefined, '10000', {}]) {
+    assert.equal(classifyVideoDuration(invalid, 15.5), 'unknown', String(invalid));
+  }
+  assert.equal(classifyVideoDuration(15500, 15.5), 'short');
+  assert.equal(classifyVideoDuration(15501, 15.5), 'long');
+});
+
+test('修改分界值后根据缓存真实毫秒重新分类，不重新读取视频文件', async (t) => {
+  const { root, mod } = await isolatedDuration(t);
+  const videos = path.join(root, 'videos');
+  fs.mkdirSync(videos);
+  const names = ['short-15.5s.mp4', 'long-15.6s.mp4', 'long-29.9s.mp4'];
+  for (const n of names) fs.copyFileSync(path.join(fixturesDir, n), path.join(videos, n));
+  const account = { name: '分界测试', videoFolder: videos };
+  const items = names.map((n) => makeRecord(videos, n));
+
+  await mod.refreshVideoDurations(account, items, {}, {
+    wait: true, stabilityWindowMs: 0, stabilityDelayMs: 0,
+  });
+  const probesAfterFirst = mod.getProbeQueueStats().totalProbesStarted;
+  assert.equal(probesAfterFirst, 3);
+
+  const inv155 = mod.getDurationInventory({ items, doneIndex: -1 }, account, { shortVideoMaxSeconds: 15.5 });
+  assert.equal(inv155.short, 1);
+  assert.equal(inv155.long, 2);
+
+  // 分界值调高至 20 秒：15.6s 变为短视频
+  const inv20 = mod.getDurationInventory({ items, doneIndex: -1 }, account, { shortVideoMaxSeconds: 20 });
+  assert.equal(inv20.short, 2);
+  assert.equal(inv20.long, 1);
+
+  // 分界值调低至 15.0 秒：全部变为长视频
+  const inv15 = mod.getDurationInventory({ items, doneIndex: -1 }, account, { shortVideoMaxSeconds: 15 });
+  assert.equal(inv15.short, 0);
+  assert.equal(inv15.long, 3);
+
+  // 确认没有触发额外视频读取
+  assert.equal(mod.getProbeQueueStats().totalProbesStarted, probesAfterFirst);
+});
+
+test('中文路径以及包含空格和括号的文件名可正常识别', async (t) => {
+  const { root } = await isolatedDuration(t);
+  const nested = path.join(root, '菲律宾3号机1号', '新品素材（精选）');
+  fs.mkdirSync(nested, { recursive: true });
+  const target = path.join(nested, '1737318339699312031 (2) [横版 测试].mp4');
+  fs.copyFileSync(path.join(fixturesDir, 'short-15.03s.mp4'), target);
+  const ms = await getVideoDurationMs(target);
+  assert.ok(Math.abs(ms - 15030) <= 20);
+  assert.equal(classifyVideoDuration(ms, 15.5), 'short');
+});
+
+test('损坏视频和0字节视频识别失败且不归类为短视频，并按退避避免高频重复读取', async (t) => {
+  const { root, mod } = await isolatedDuration(t);
+  const videos = path.join(root, 'videos');
+  fs.mkdirSync(videos);
+  const corrupt = path.join(videos, 'bad.mp4');
+  const truncated = path.join(videos, 'truncated.mp4');
+  const zero = path.join(videos, 'empty.mp4');
+  fs.writeFileSync(corrupt, Buffer.from('not a real mp4 file contents here!!!'));
+  const orig = fs.readFileSync(path.join(fixturesDir, 'long-30s-moov-end.mp4'));
+  fs.writeFileSync(truncated, orig.subarray(0, 200)); // 缺少末尾 moov
+  fs.writeFileSync(zero, Buffer.alloc(0));
+
+  const old = new Date(Date.now() - 60_000);
+  for (const f of [corrupt, truncated, zero]) fs.utimesSync(f, old, old);
+
+  const account = { name: '损坏测试', videoFolder: videos };
+  const items = ['bad.mp4', 'truncated.mp4', 'empty.mp4'].map((n) => makeRecord(videos, n));
+  await mod.refreshVideoDurations(account, items, {}, {
+    wait: true, stabilityWindowMs: 0, zeroByteGraceMs: 0, retryBackoffMs: [60_000],
+  });
+
+  const inv = mod.getDurationInventory({ items, doneIndex: -1 }, account, { shortVideoMaxSeconds: 15.5 });
+  assert.equal(inv.short, 0);
+  assert.equal(inv.long, 0);
+  assert.equal(inv.failed, 3);
+  assert.equal(inv.failedVideos.length, 3);
+  assert.match(inv.failedVideos.find((v) => v.filename === 'empty.mp4').reason, /0字节/);
+  assert.match(inv.failedVideos.find((v) => v.filename === 'truncated.mp4').reason, /moov/);
+
+  // 退避期内再次刷新不重复读取
+  const before = mod.getProbeQueueStats().totalProbesStarted;
+  const res = await mod.refreshVideoDurations(account, items, {}, {
+    wait: true, stabilityWindowMs: 0, zeroByteGraceMs: 0, retryBackoffMs: [60_000],
+  });
+  assert.equal(res.enqueued, 0);
+  assert.equal(mod.getProbeQueueStats().totalProbesStarted, before);
+});
+
+test('正在复制的文件暂标记为待识别，不误判为0秒短视频或识别失败', async (t) => {
+  const { root, mod } = await isolatedDuration(t);
+  const videos = path.join(root, 'videos');
+  fs.mkdirSync(videos);
+  const copying = path.join(videos, 'copying.mp4');
+  fs.writeFileSync(copying, Buffer.alloc(0)); // 刚创建 0 字节，mtime 为当前时刻
+
+  const account = { name: '复制中测试', videoFolder: videos };
+  const items = [makeRecord(videos, 'copying.mp4')];
+  await mod.refreshVideoDurations(account, items, {}, {
+    wait: true,
+    stabilityWindowMs: 5000,
+    stabilityDelayMs: 30,
+    zeroByteGraceMs: 5000,
+  });
+
+  const info = mod.getDurationInfo(account, items[0]);
+  assert.equal(info.status, 'pending');
+  assert.equal(info.durationMs, null);
+  const inv = mod.getDurationInventory({ items, doneIndex: -1 }, account, { shortVideoMaxSeconds: 15.5 });
+  assert.equal(inv.short, 0);
+  assert.equal(inv.unknown, 1);
+  assert.equal(inv.failed, 0);
+
+  // 文件持续写入时，也不误判
+  fs.writeFileSync(copying, Buffer.from('partial'));
+  const st1 = makeRecord(videos, 'copying.mp4');
+  const p = mod.refreshVideoDurations(account, [st1], {}, {
+    wait: true,
+    stabilityWindowMs: 5000,
+    stabilityDelayMs: 80,
+    zeroByteGraceMs: 5000,
+  });
+  setTimeout(() => {
+    fs.copyFileSync(path.join(fixturesDir, 'short-10s.mp4'), copying);
+  }, 25);
+  await p;
+  assert.equal(mod.getDurationInfo(account, st1).status, 'pending');
+});
+
+test('视频时长识别超时正确报错并记录失败', async (t) => {
+  const { root, mod } = await isolatedDuration(t);
+  const videos = path.join(root, 'videos');
+  fs.mkdirSync(videos);
+  const f = path.join(videos, 'slow.mp4');
+  fs.copyFileSync(path.join(fixturesDir, 'short-10s.mp4'), f);
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(f, old, old);
+
+  await assert.rejects(
+    getVideoDurationMs(f, {
+      timeoutMs: 40,
+      probeFn: () => new Promise((resolve) => setTimeout(() => resolve(10000), 300)),
+    }),
+    /超时/
+  );
+
+  const account = { name: '超时测试', videoFolder: videos };
+  const items = [makeRecord(videos, 'slow.mp4')];
+  await mod.refreshVideoDurations(account, items, {}, {
+    wait: true,
+    stabilityWindowMs: 0,
+    stabilityDelayMs: 0,
+    timeoutMs: 40,
+    probeFn: () => new Promise((resolve) => setTimeout(() => resolve(10000), 300)),
+  });
+  const info = mod.getDurationInfo(account, items[0]);
+  assert.equal(info.status, 'failed');
+  assert.match(info.lastError, /超时/);
+});
+
+test('syncFilesIntoQueue 保留已有 durationMs 元数据', () => {
+  const state = {
+    items: [
+      { filename: '100.mp4', relativePath: '100.mp4', productId: '100', size: 1000, mtimeMs: 100, durationMs: 29870 },
+    ],
+    doneIndex: -1,
+    pendingIndex: null,
+  };
+  const records = [
+    { filename: '100.mp4', relativePath: '100.mp4', productId: '100', size: 1000, mtimeMs: 100 },
+    { filename: '200.mp4', relativePath: '200.mp4', productId: '200', size: 2000, mtimeMs: 200 },
+  ];
+  syncFilesIntoQueue(state, records);
+  assert.equal(state.items[0].durationMs, 29870);
+  assert.equal(state.items[1].productId, '200');
+});

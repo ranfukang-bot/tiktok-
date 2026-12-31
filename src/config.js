@@ -2,6 +2,21 @@ import { readFileSync, writeFileSync, existsSync, copyFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { parseHm } from './dailyQuota.js';
+import {
+  DEFAULT_SHORT_VIDEO_MAX_SECONDS,
+  DEFAULT_DURATION_MIX,
+  resolveShortVideoMaxSeconds,
+  resolveGlobalDurationMix,
+  resolveDurationMix,
+} from './durationMix.js';
+
+export {
+  DEFAULT_SHORT_VIDEO_MAX_SECONDS,
+  DEFAULT_DURATION_MIX,
+  resolveShortVideoMaxSeconds,
+  resolveGlobalDurationMix,
+  resolveDurationMix,
+};
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_DIR = path.join(__dirname, '..', 'config');
@@ -32,7 +47,13 @@ export function loadSettings() {
     throw new Error('settings.json 里必须配置 minIntervalMs / maxIntervalMs');
   }
   delete settings.problemFolder; // 旧全局路径不迁移，也不用于移动
-  return { cycleAlertMs: 90 * 60 * 1000, productMoveBreaker: 3, ...settings };
+  return {
+    cycleAlertMs: 90 * 60 * 1000,
+    productMoveBreaker: 3,
+    shortVideoMaxSeconds: DEFAULT_SHORT_VIDEO_MAX_SECONDS,
+    durationMix: { ...DEFAULT_DURATION_MIX },
+    ...settings,
+  };
 }
 
 export function saveSettings(settings) {

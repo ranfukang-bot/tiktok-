@@ -2,6 +2,7 @@ import fs, { readFileSync, existsSync, mkdirSync, renameSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { renameAccountDurationCache } from './videoDuration.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATE_DIR = path.join(__dirname, '..', 'state');
@@ -72,14 +73,19 @@ function defaultState() {
     // 跟当前算出来的日期对不上就说明跨天了，publishedToday 会被清零重新计数。
     publishDayKey: '',
     publishedToday: 0,
+    publishedShortToday: 0,
+    publishedLongToday: 0,
+    publishedUnknownToday: 0,
     // 独立于文件队列保存，已发布视频被回收、重新扫描或重启后仍能限制同产品。
     publishedProductIdsToday: [],
     // 固定时间节点模式：今天已经用掉了哪几个节点(存节点的开始时间，如 "19:30")。
     // 跨天跟 publishedToday 一起清空。
     slotsUsedToday: [],
-    // 正在等发布结果确认的那一条当初占的是哪个节点(含当天日期)。人工确认时按这份
-    // 记账，而不是按"确认那一刻"的节点——中午发的不该占掉晚上的节点。
+    // 正在等发布结果确认的那一条当初占的是哪个节点(含当天日期)及锁定时的视频时长分类。
+    // 人工确认时按这份记账，不受等待期间修改阈值或跨节点影响。
     pendingSlot: null,
+    pendingDurationMs: null,
+    pendingDurationType: null,
     updatedAt: Date.now(),
   };
 }
@@ -168,7 +174,7 @@ export function validateAccountNames(accounts) {
   for (const account of accounts) {
     const key = slug(account.name).toLowerCase();
     if (seen.has(key)) throw new Error(`账号名称对应同一个状态文件："${seen.get(key)}" 和 "${account.name}"，请换一个名称`);
-    if (['joblist', 'product-verdicts', 'moved-videos'].includes(key)) throw new Error(`账号名称 "${account.name}" 与系统状态文件重名，请换一个名称`);
+    if (['joblist', 'product-verdicts', 'moved-videos', 'video-durations'].includes(key)) throw new Error(`账号名称 "${account.name}" 与系统状态文件重名，请换一个名称`);
     seen.set(key, account.name);
   }
 }
@@ -210,6 +216,9 @@ export function renameAccountStates(renames, { isProcessing, commit }) {
       joblistWritten = true;
     }
     commit();
+    for (const { from, to } of renames) {
+      try { renameAccountDurationCache(from, to); } catch { /* 缓存迁移失败不回滚已提交状态 */ }
+    }
   } catch (err) {
     for (const move of moved.reverse()) renameSync(move.target, move.source);
     if (joblistWritten) atomicWriteFileSync(joblistPath, originalJoblist);
