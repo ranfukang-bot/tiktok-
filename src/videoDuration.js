@@ -1183,16 +1183,17 @@ function normIdStr(value) {
 }
 
 function itemIdentity(item) {
-  return `${item?.size || 0}|${item?.mtimeMs || 0}|${normIdStr(item?.mtimeNs)}|${normIdStr(item?.ino)}|${normIdStr(item?.dev)}`;
+  return `${item?.size || 0}|${item?.mtimeMs || 0}|${normIdStr(item?.mtimeNs)}|${normIdStr(item?.ctimeNs)}|${normIdStr(item?.ino)}|${normIdStr(item?.dev)}`;
 }
 
 // 缓存条目与队列项/磁盘元数据的统一比对：
-// 当待查项带有强身份字段（mtimeNs/ino/dev）时，要求缓存条目也必须具备且完全一致，防止同名同大小同修改时间换片误命中。
+// 当待查项带有强身份字段（mtimeNs/ctimeNs/ino/dev）时，要求缓存条目也必须具备且完全一致，防止同名同大小同修改时间换片误命中。
 function entryMatchesItem(entry, item) {
   if (!entry || !item) return false;
   if ((entry.size || 0) !== (item.size || 0)) return false;
   if ((entry.mtimeMs || 0) !== (item.mtimeMs || 0)) return false;
-  for (const field of ['mtimeNs', 'ino', 'dev']) {
+  if (entry.canonicalFolder && item.canonicalFolder && entry.canonicalFolder !== item.canonicalFolder) return false;
+  for (const field of ['mtimeNs', 'ctimeNs', 'ino', 'dev']) {
     const iv = normIdStr(item[field]);
     const ev = normIdStr(entry[field]);
     if (iv && ev && iv !== ev) return false;
@@ -1206,6 +1207,7 @@ function sameDiskMeta(a, b) {
   return a.size === b.size &&
     a.mtimeMs === b.mtimeMs &&
     normIdStr(a.mtimeNs) === normIdStr(b.mtimeNs) &&
+    normIdStr(a.ctimeNs) === normIdStr(b.ctimeNs) &&
     normIdStr(a.ino) === normIdStr(b.ino) &&
     normIdStr(a.dev) === normIdStr(b.dev);
 }
@@ -1284,6 +1286,8 @@ function markStabilizing(task) {
     size: task.size,
     mtimeMs: task.mtimeMs,
     mtimeNs: task.mtimeNs ?? null,
+    ctimeNs: task.ctimeNs ?? null,
+    canonicalFolder: task.canonicalFolder ?? null,
     ino: task.ino ?? null,
     dev: task.dev ?? null,
     identity: task.identity,
@@ -1303,6 +1307,7 @@ function isValidCacheEntry(entry) {
   }
   if (!Number.isFinite(entry.size) || entry.size < 0) return false;
   if (!Number.isFinite(entry.mtimeMs)) return false;
+  if (!isValidOptionalId(entry.ctimeNs) || !isValidOptionalId(entry.canonicalFolder)) return false;
   if (!isValidOptionalId(entry.mtimeNs) || !isValidOptionalId(entry.ino) || !isValidOptionalId(entry.dev)) return false;
   if (entry.status !== 'ok' && entry.status !== 'failed') return false;
   if (entry.status === 'ok' && (typeof entry.durationMs !== 'number' || !Number.isFinite(entry.durationMs) || entry.durationMs <= 0)) {
@@ -1429,10 +1434,7 @@ export async function flushDurationCache() {
 export function getDurationInfo(account, item) {
   const data = loadCacheSync();
   if (account?.name && account?.videoFolder && item?.relativePath) {
-    if (typeof item.canonicalFolder === 'string' && item.canonicalFolder.trim() &&
-        normalizeFolderKey(account.videoFolder) !== normalizeFolderKey(item.canonicalFolder)) {
-      return { status: 'pending', durationMs: null, failCount: 0, lastError: '' };
-    }
+    // 键始终使用配置路径；真实目录由扫描记录与缓存相互核对。联接路径可能不同于真实目录，查询时不访问磁盘。
     const key = makeCacheKey(account.name, account.videoFolder, item.relativePath);
     const entry = data.entries[key];
     if (entry && entryMatchesItem(entry, item)) {
@@ -1468,18 +1470,15 @@ export function getDurationInfo(account, item) {
 export function getDurationCacheIdentity(account, item) {
   const data = loadCacheSync();
   if (!account?.name || !account?.videoFolder || !item?.relativePath) return null;
-  if (typeof item.canonicalFolder === 'string' && item.canonicalFolder.trim() &&
-      normalizeFolderKey(account.videoFolder) !== normalizeFolderKey(item.canonicalFolder)) {
-    return null;
-  }
   const key = makeCacheKey(account.name, account.videoFolder, item.relativePath);
   const entry = data.entries[key];
   if (!entry || entry.status !== 'ok' || !entryMatchesItem(entry, item)) return null;
   return {
-    canonicalFolder: normalizeFolderKey(entry.videoFolder),
+    canonicalFolder: entry.canonicalFolder || item.canonicalFolder || normalizeFolderKey(entry.videoFolder),
     size: entry.size,
     mtimeMs: entry.mtimeMs,
     mtimeNs: entry.mtimeNs ?? null,
+    ctimeNs: entry.ctimeNs ?? null,
     ino: entry.ino ?? null,
     dev: entry.dev ?? null,
   };
@@ -1864,6 +1863,8 @@ async function runSingleTask(task) {
     size: stat1.size,
     mtimeMs: stat1.mtimeMs,
     mtimeNs: stat1.mtimeNs,
+    ctimeNs: stat1.ctimeNs ?? null,
+    canonicalFolder: task.canonicalFolder ?? null,
     ino: stat1.ino,
     dev: stat1.dev,
     status: 'ok',
@@ -1894,6 +1895,8 @@ function recordFailure(data, task, message, retryBackoffMs, maxRetries, diskMeta
     size: meta.size,
     mtimeMs: meta.mtimeMs,
     mtimeNs: meta.mtimeNs ?? null,
+    ctimeNs: meta.ctimeNs ?? null,
+    canonicalFolder: task.canonicalFolder ?? null,
     ino: meta.ino ?? null,
     dev: meta.dev ?? null,
     status: 'failed',
@@ -1922,6 +1925,8 @@ function pumpQueue(maxConcurrency) {
       size: task.size,
       mtimeMs: task.mtimeMs,
       mtimeNs: task.mtimeNs ?? null,
+      ctimeNs: task.ctimeNs ?? null,
+      canonicalFolder: task.canonicalFolder ?? null,
       ino: task.ino ?? null,
       dev: task.dev ?? null,
       identity: task.identity,
@@ -1992,6 +1997,8 @@ export function refreshVideoDurations(account, items = [], settings = {}, option
       size: item.size || 0,
       mtimeMs: item.mtimeMs || 0,
       mtimeNs: item.mtimeNs ?? null,
+      ctimeNs: item.ctimeNs ?? null,
+      canonicalFolder: item.canonicalFolder ?? null,
       ino: item.ino ?? null,
       dev: item.dev ?? null,
       identity: id,

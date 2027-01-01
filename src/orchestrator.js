@@ -1,5 +1,4 @@
 import { chromium } from 'playwright-core';
-import fs from 'node:fs';
 import {
   loadSettings,
   loadAccounts,
@@ -19,6 +18,7 @@ import {
   syncFilesIntoQueue,
   deletePublishedFile,
   captureFileIdentity,
+  sampleVideo,
   canonicalizeFolder,
   matchesFileIdentity,
 } from './folderScanner.js';
@@ -405,6 +405,7 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
 
       let publishAttempted = false;
       let uploadedFileIdentity = null;
+      let uploadSample = null;
       let result;
       try {
         result = await uploadCycle({
@@ -420,6 +421,9 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
             if (rolloverIfNewDay(latest, timezone)) setState(account.name, latest);
             assertProductCanPublish(latest, item.productId, timezone);
             uploadedFileIdentity = assertSelectedFileUnchanged(account, item);
+            uploadSample = sampleVideo(uploadedFileIdentity);
+            // 取样期间如果又被替换/删除，不能把新文件交给浏览器。
+            if (!uploadSample) assertSelectedFileUnchanged(account, item);
           },
           beforePublishClick: async () => {
             // 第一条必须在节点内开始；本轮补发也通过同一套安全检查。
@@ -453,6 +457,8 @@ async function processAccountOnce(account, settings, adapter, log, slot, account
             s.pendingDurationType = lockedDurationType;
             // 同步落盘当次上传的原文件身份，自动确认或人工确认（含重启后）都按这份核实后再回收。
             s.pendingFileIdentity = uploadedFileIdentity || captureVerifiedFallbackIdentity(account, item);
+            if (uploadSample) s.items[nextIdx].publishedSample = uploadSample;
+            else s.items[nextIdx].legacyCompleted = true;
             setState(account.name, s);
           },
         });

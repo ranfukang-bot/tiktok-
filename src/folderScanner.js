@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { moveToTrash } from './trash.js';
@@ -47,6 +48,7 @@ export function statBigIntToMeta(big) {
     isFile: typeof big.isFile === 'function' ? big.isFile() : true,
     size: Number(big.size),
     mtimeMs,
+    ctimeNs: typeof big.ctimeNs === 'bigint' ? big.ctimeNs.toString() : null,
     mtimeNs: typeof big.mtimeNs === 'bigint' ? big.mtimeNs.toString() : null,
     ino: typeof big.ino === 'bigint' && big.ino > 0n ? big.ino.toString() : null,
     dev: typeof big.dev === 'bigint' && big.dev > 0n ? big.dev.toString() : null,
@@ -65,7 +67,7 @@ export function matchesFileIdentity(reference, actual, { requireStrict = false }
   if (refFolder && actFolder && refFolder !== actFolder) return false;
   if (requireStrict && refFolder && !actFolder) return false;
 
-  for (const field of ['mtimeNs', 'ino', 'dev']) {
+  for (const field of ['mtimeNs', 'ctimeNs', 'ino', 'dev']) {
     const refVal = normIdentityStr(reference[field]);
     const actVal = normIdentityStr(actual[field]);
     if (refVal && actVal && refVal !== actVal) return false;
@@ -93,6 +95,7 @@ export async function scanDirectory(rootDir, extensions, prefix = '', canonicalR
         size: meta.size,
         mtimeMs: meta.mtimeMs,
         mtimeNs: meta.mtimeNs,
+        ctimeNs: meta.ctimeNs,
         ino: meta.ino,
         dev: meta.dev,
         canonicalFolder: rootCanonical,
@@ -116,7 +119,7 @@ function isPathInsideFolder(canonicalFolder, filePath) {
     normFile = normalizeCanonicalPath(path.resolve(filePath));
   }
   const rel = path.relative(canonicalFolder, normFile);
-  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
 }
 
 // 捕获当次上传原文件的精确身份（含规范化根目录、相对路径、大小、修改时间及可选文件ID），
@@ -137,6 +140,7 @@ export function captureFileIdentity(videoFolder, item) {
       size: meta.size,
       mtimeMs: meta.mtimeMs,
       mtimeNs: meta.mtimeNs,
+      ctimeNs: meta.ctimeNs,
       ino: meta.ino,
       dev: meta.dev,
     };
@@ -190,9 +194,10 @@ export async function deletePublishedFile(videoFolder, item, log, expectedIdenti
   }
   const mtimeMsMatch = meta.mtimeMs === expectedIdentity.mtimeMs;
   const mtimeNsMatch = expectedIdentity.mtimeNs == null || meta.mtimeNs === expectedIdentity.mtimeNs;
+  const ctimeNsMatch = expectedIdentity.ctimeNs == null || meta.ctimeNs === expectedIdentity.ctimeNs;
   const inoMatch = expectedIdentity.ino == null || meta.ino === expectedIdentity.ino;
   const devMatch = expectedIdentity.dev == null || meta.dev === expectedIdentity.dev;
-  if (meta.size !== expectedIdentity.size || !mtimeMsMatch || !mtimeNsMatch || !inoMatch || !devMatch) {
+  if (meta.size !== expectedIdentity.size || !mtimeMsMatch || !mtimeNsMatch || !ctimeNsMatch || !inoMatch || !devMatch) {
     if (log) log.warn(`目标文件已被替换或修改（身份不匹配），跳过移入回收站以免误删新视频: ${rel}`);
     return false;
   }
@@ -204,6 +209,45 @@ export async function deletePublishedFile(videoFolder, item, log, expectedIdenti
     if (log) log.warn(`发布成功了，但移到回收站失败(不影响发布结果，文件还留在原地): ${item.relativePath} - ${err.message}`);
     return false;
   }
+}
+
+// 仅在上传时、已发文件仅 ctime 变化时取样，普通扫描不读视频内容。
+// 文件属性/权限变化也会更新 ctime，不能仅凭该字段把已发布的视频重新入队。
+export function sampleVideo(identity) {
+  if (!identity?.canonicalFolder || !identity.relativePath) return null;
+  const file = resolveItemPath(identity.canonicalFolder, identity);
+  let fd;
+  try {
+    if (!isPathInsideFolder(identity.canonicalFolder, file)) return null;
+    fd = fs.openSync(file, 'r');
+    const stat = () => statBigIntToMeta(fs.fstatSync(fd, { bigint: true }));
+    if (!matchesFileIdentity(identity, stat())) return null;
+    const hash = createHash('sha256');
+    const len = Math.min(4096, identity.size);
+    const buf = Buffer.alloc(len);
+    const last = identity.size - len;
+    for (const offset of new Set([0, Math.floor(last / 2), last])) {
+      if (fs.readSync(fd, buf, 0, len, offset) !== len) return null;
+      hash.update(buf);
+    }
+    return matchesFileIdentity(identity, stat()) ? hash.digest('hex') : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd != null) { try { fs.closeSync(fd); } catch { /* 只读句柄，清理失败不打断扫描 */ } }
+  }
+}
+
+function sameQueueFile(item, record, completed) {
+  if (matchesFileIdentity(item, record)) return true;
+  if (!completed || !item.ctimeNs || !record.ctimeNs ||
+      item.ctimeNs === record.ctimeNs || !matchesFileIdentity({ ...item, ctimeNs: null }, record)) return false;
+  // 升级前已完成的队列没有上传时的取样；不能只因属性变化就把它当作新视频。
+  if (item.legacyCompleted) return true;
+  if (!item.publishedSample) return false;
+  const current = sampleVideo(record);
+  // 不能核实是否换片时保留已发状态，避免重发。
+  return !current || current === item.publishedSample;
 }
 
 function normalizedRelKey(item) {
@@ -250,14 +294,20 @@ export function syncFilesIntoQueue(state, records) {
   previousItems.forEach((item, oldIndex) => {
     const candidates = buckets.get(normalizedRelKey(item));
     if (!candidates) return;
-    const currentRecord = candidates.find((cand) => !matchedRecords.has(cand) && matchesFileIdentity(item, cand));
+    const currentRecord = candidates.find((cand) => !matchedRecords.has(cand) && sameQueueFile(item, cand, oldIndex <= previousDoneIndex));
     if (!currentRecord) return;
     // 队列同步时保留已有 durationMs 元数据，避免被新扫描对象冲掉。
     const preserved =
       currentRecord.durationMs == null && typeof item.durationMs === 'number' && Number.isFinite(item.durationMs) && item.durationMs > 0
         ? { ...currentRecord, durationMs: item.durationMs }
         : currentRecord;
-    retainedItems.push(preserved);
+    if (oldIndex <= previousDoneIndex && item.publishedSample) {
+      retainedItems.push({ ...preserved, publishedSample: item.publishedSample });
+    } else if (oldIndex <= previousDoneIndex && (item.legacyCompleted || !item.ctimeNs)) {
+      retainedItems.push({ ...preserved, legacyCompleted: true });
+    } else {
+      retainedItems.push(preserved);
+    }
     matchedRecords.add(currentRecord);
     if (oldIndex <= previousDoneIndex) retainedCompletedCount += 1;
   });

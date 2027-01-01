@@ -108,6 +108,70 @@ async function recoveryFixture(t, settingsOverrides = {}, accountOverrides = {})
   };
 }
 
+test('目录联接：识别及上传使用同一真实目录，重启读缓存不触碰视频目录', async t => {
+  const f = await recoveryFixture(t);
+  await f.addVideo('88.mp4', 'short-10s.mp4');
+  const alias = path.join(f.root, '视频入口');
+  fs.symlinkSync(f.videos, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  f.account.videoFolder = alias;
+  f.cfg.saveAccounts([f.account]);
+  await f.syncAndProbe();
+  const item = f.state().items[0];
+  assert.equal(f.controller.getStatus().accounts[0].durationInventory.short, 1);
+  const fresh = await f.load('videoDuration.js', '?alias');
+  fs.unlinkSync(alias);
+  assert.equal(fresh.getDurationInfo(f.account, item).durationMs, 10000);
+  assert.equal(fresh.getDurationCacheIdentity(f.account, item).canonicalFolder, item.canonicalFolder);
+  fs.symlinkSync(f.videos, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  await f.runTick(f.makeRuntime(async ctx => {
+    await ctx.beforePublishClick();
+    return { published: true };
+  }));
+  assert.equal(f.state().publishedShortToday, 1);
+  assert.deepEqual(f.uploaded, ['88.mp4']);
+  fs.unlinkSync(alias);
+});
+
+test('仅文件属性变化不能重发已完成视频，原地改成等长的新内容才重新入队', async t => {
+  const f = await recoveryFixture(t);
+  const file = path.join(f.videos, '88.mp4');
+  const files = ['short-10s.mp4', 'long-30s-moov-end.mp4'].map(n => fs.readFileSync(path.join(fixturesDir, n)));
+  const size = Math.max(...files.map(buf => buf.length)) + 16;
+  function write(buf) {
+    const pad = Buffer.alloc(size - buf.length);
+    pad.writeUInt32BE(pad.length);
+    pad.write('free', 4);
+    fs.writeFileSync(file, Buffer.concat([buf, pad]));
+    fs.utimesSync(file, 1700000000, 1700000000);
+  }
+  write(files[0]);
+  await f.syncAndProbe();
+  await f.runTick(f.makeRuntime(async ctx => {
+    await ctx.beforePublishClick();
+    return { published: true };
+  }));
+  const previous = fs.statSync(file, { bigint: true });
+  const scanner = await f.load('folderScanner.js');
+  const legacy = { items: [{ relativePath: '88.mp4', size: Number(previous.size),
+    mtimeMs: 1700000000000 }], doneIndex: 0 };
+  scanner.syncFilesIntoQueue(legacy, await scanner.scanDirectory(f.videos, ['.mp4']));
+  assert.equal(legacy.doneIndex, 0);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  fs.utimesSync(file, 1700000100, 1700000000);
+  scanner.syncFilesIntoQueue(legacy, await scanner.scanDirectory(f.videos, ['.mp4']));
+  assert.equal(legacy.doneIndex, 0);
+  await f.syncAndProbe();
+  assert.equal(f.state().doneIndex, 0);
+  assert.equal(f.controller.getStatus().accounts[0].remaining, 0);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  write(files[1]);
+  assert.equal(fs.statSync(file, { bigint: true }).ino, previous.ino);
+  await f.syncAndProbe();
+  assert.equal(f.state().doneIndex, -1);
+  assert.equal(f.controller.getStatus().accounts[0].durationInventory.long, 1);
+  assert.equal(f.state().publishedShortToday, 1);
+});
+
 test('短视频和长视频发布失败均不扣分类额度；关窗后重开仍选正确类别', async (t) => {
   const f = await recoveryFixture(t);
   await f.addVideo('100.mp4', 'short-10s.mp4');
@@ -757,7 +821,7 @@ test('deleteAfterPublish=true 时回收站严格核对原文件身份：未换�
   }
 });
 
-test('同名同大小同纳秒修改时间换片（不同文件 ID）：pre-upload/during-open 零上传零回收；same-root/new-root 当日入长片库存且次日可按长片发出', async (t) => {
+test('同名同大小同纳秒修改时间换片（替换与原地覆盖）：pre-upload/during-open 零上传零回收；same-root/new-root 当日入长片库存且次日可按长片发出', async (t) => {
   const sandbox = fs.mkdtempSync(path.join(repo, '.scheduler-test-'));
   const sandboxUrl = pathToFileURL(sandbox + path.sep).href;
   const recycled = [];
@@ -843,17 +907,24 @@ test('同名同大小同纳秒修改时间换片（不同文件 ID）：pre-uplo
   }
 
   // 1) pre-upload 与 during-open
-  for (const mode of ['pre-upload', 'during-open']) {
+  for (const mode of ['pre-upload', 'during-open', 'in-place-open']) {
     const c = await setupCase(mode);
     await c.sync();
     const startId = fs.statSync(c.file, { bigint: true });
+    if (mode.startsWith('in-place')) await new Promise(resolve => setTimeout(resolve, 40));
     const swap = () => {
-      fs.renameSync(c.file, path.join(c.root, 'orig.mp4'));
-      writeVideo(c.file, longPad);
+      if (mode === 'in-place-open') {
+        fs.writeFileSync(c.file, fs.readFileSync(longPad));
+        fs.utimesSync(c.file, 1700000000, 1700000000);
+      } else {
+        fs.renameSync(c.file, path.join(c.root, 'orig.mp4'));
+        writeVideo(c.file, longPad);
+      }
       const nextId = fs.statSync(c.file, { bigint: true });
       assert.equal(nextId.size, startId.size);
       assert.equal(nextId.mtimeNs, startId.mtimeNs);
-      assert.notEqual(nextId.ino, startId.ino);
+      if (mode === 'in-place-open') assert.equal(nextId.ino, startId.ino);
+      else assert.notEqual(nextId.ino, startId.ino);
     };
     if (mode === 'pre-upload') {
       swap();
@@ -863,7 +934,7 @@ test('同名同大小同纳秒修改时间换片（不同文件 ID）：pre-uplo
     const uploads = [];
     const clicks = [];
     const adapters = new Map([['fake', {
-      async startProfile() { if (mode === 'during-open') swap(); return { wsEndpoint: 'fake' }; },
+      async startProfile() { if (mode !== 'pre-upload') swap(); return { wsEndpoint: 'fake' }; },
       async stopProfile() {},
     }]]);
     now += 100;
@@ -892,10 +963,11 @@ test('同名同大小同纳秒修改时间换片（不同文件 ID）：pre-uplo
   }
 
   // 2) same-root 与 new-root
-  for (const mode of ['same-root', 'new-root']) {
+  for (const mode of ['same-root', 'new-root', 'in-place-confirm']) {
     const c = await setupCase(mode);
     await c.sync();
     const startId = fs.statSync(c.file, { bigint: true });
+    if (mode.startsWith('in-place')) await new Promise(resolve => setTimeout(resolve, 40));
     const beforeBin = recycled.length;
     const adapters = new Map([['fake', { async startProfile() { return { wsEndpoint: 'fake' }; }, async stopProfile() {} }]]);
     now += 100;
@@ -914,15 +986,21 @@ test('同名同大小同纳秒修改时间换片（不同文件 ID）：pre-uplo
     if (mode === 'new-root') {
       fs.mkdirSync(nextRoot);
       c.setAccounts([{ ...c.account, videoFolder: nextRoot }]);
-    } else {
+    } else if (mode === 'same-root') {
       fs.renameSync(c.file, path.join(c.root, 'orig.mp4'));
     }
     const current = path.join(nextRoot, '88.mp4');
-    writeVideo(current, longPad);
+    if (mode === 'in-place-confirm') {
+      fs.writeFileSync(current, fs.readFileSync(longPad));
+      fs.utimesSync(current, 1700000000, 1700000000);
+    } else {
+      writeVideo(current, longPad);
+    }
     const nextId = fs.statSync(current, { bigint: true });
     assert.equal(nextId.size, startId.size);
     assert.equal(nextId.mtimeNs, startId.mtimeNs);
-    assert.notEqual(nextId.ino, startId.ino);
+    if (mode === 'in-place-confirm') assert.equal(nextId.ino, startId.ino);
+    else assert.notEqual(nextId.ino, startId.ino);
 
     await c.ctl.resolveUncertain(mode, 'published');
     const updatedAcc = c.cfg.loadAllAccounts()[0];
